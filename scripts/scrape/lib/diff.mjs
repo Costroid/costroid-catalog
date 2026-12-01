@@ -26,7 +26,8 @@ const countBy = (entries) => {
   return counts;
 };
 
-export function renderDiff({ added, removed, changed }, { version, previous }) {
+// `lead` holds lines that belong in the report's first lines, after the sentence that names the comparison.
+export function renderDiff({ added, removed, changed }, { version, previous, lead = [] }) {
   const providers = [...new Set([...added, ...removed, ...changed].map(({ provider }) => provider))];
   const [plus, minus, moved] = [countBy(added), countBy(removed), countBy(changed)];
   const lines = [
@@ -34,6 +35,7 @@ export function renderDiff({ added, removed, changed }, { version, previous }) {
     '',
     previous ? `Rows compared by SkuPriceId with sheets from ${previous}.` : 'First release. Every row is new.',
     '',
+    ...lead,
     '| Sheet | Added | Removed | Changed |',
     '| ----- | ----- | ------- | ------- |',
     ...providers.map(

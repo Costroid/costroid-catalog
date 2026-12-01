@@ -179,8 +179,52 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
   const parsed = parser.parse(pages, factory, earlier);
   // The sheet's own fallback replaces any a parser states for its page alone.
   const onPage = parsed.rows.filter(({ RowType }) => RowType !== 'fallback');
-  const rows = [...onPage, ...keptFrom(earlier, onPage)];
+  const ended = ({ EffectiveEnd }) => EffectiveEnd !== null && EffectiveEnd <= sheetDate;
+  const earlierRows = earlier?.rows ?? [];
+  // A release prices every request it is pinned for, whatever its day, so a price of the earlier sheet that ends
+  // by this sheet's date is carried as that sheet read it, with its own start and end. It comes before the price
+  // that follows it, so a reader that takes the first row holding on a day finds it for the days it held.
+  const carried = earlierRows.filter((row) => row.RowType === 'unit_price' && ended(row));
+  const carriedIds = new Set(carried.map(({ SkuPriceId }) => SkuPriceId));
+  const earlierIds = new Set(earlierRows.map(({ SkuPriceId }) => SkuPriceId));
+  const stated = [...onPage, ...keptFrom(earlier, onPage)];
+  // A price that starts on the sheet date takes the dated SkuPriceId when it follows a carried price, or when the
+  // earlier sheet already named it so, so a published id never names two prices.
+  const dated = (row) => `${row.SkuPriceId}:from-${sheetDate}`;
+  const following = (row) =>
+    row.RowType === 'unit_price' &&
+    row.EffectiveStart === sheetDate &&
+    (carriedIds.has(row.SkuPriceId) || earlierIds.has(dated(row)));
+  const current = stated
+    .filter((row) => !ended(row))
+    .map((row) => (following(row) ? { ...row, SkuPriceId: dated(row) } : row));
+  // A price of the earlier sheet that the page no longer lists, for a model the page still prices, ends on the
+  // sheet date: the page states the model's prices and this one is not among them. It is carried as the earlier
+  // sheet read it, with that end, so a request made before the sheet date still finds it.
+  const listed = new Set([...carried, ...current].map(({ SkuPriceId }) => SkuPriceId));
+  const pricedTiers = new Set(
+    current.filter(({ RowType }) => RowType === 'unit_price').map((row) => `${row.ModelId} ${row.ServiceTier}`),
+  );
+  const priced = new Set(current.filter(({ RowType }) => RowType === 'unit_price').map(({ ModelId }) => ModelId));
+  const closed = earlierRows
+    .filter(
+      (row) => row.RowType === 'unit_price' && !ended(row) && priced.has(row.ModelId) && !listed.has(row.SkuPriceId),
+    )
+    .map(({ SourceUrl, RetrievalDate, SourceSha256, ...row }) => {
+      const what = pricedTiers.has(`${row.ModelId} ${row.ServiceTier}`)
+        ? 'this price'
+        : row.ServiceTier === 'fast'
+          ? 'fast mode'
+          : `the ${row.ServiceTier} tier`;
+      const Note = `The page read ${sheetDate} no longer lists ${what} for this model.`;
+      return { ...row, EffectiveEnd: sheetDate, Note, SourceUrl, RetrievalDate, SourceSha256 };
+    });
+  const rows = [...carried, ...closed, ...current];
   return {
+    // A price that ended by the sheet date and that no earlier sheet carried has no day of its own to price.
+    ended: stated
+      .filter((row) => ended(row) && !carriedIds.has(row.SkuPriceId))
+      .map((row) => ({ provider: sheet, row })),
     sheet: {
       $schema: `../../schema/v${SCHEMA_VERSION}/catalog.schema.json`,
       SchemaVersion: SCHEMA_VERSION,
@@ -210,47 +254,131 @@ function buildOptions(
 export function buildSheets(pages, options) {
   const resolved = buildOptions(pages, options);
   const built = PARSERS.map((parser) => buildSheet(parser, pages, resolved));
-  return { sheets: built.map(({ sheet }) => sheet), omissions: built.flatMap(({ omissions }) => omissions) };
+  return {
+    sheets: built.map(({ sheet }) => sheet),
+    omissions: built.flatMap(({ omissions }) => omissions),
+    ended: built.flatMap(({ ended }) => ended),
+  };
 }
 
 // Builds every sheet whose parser reads its page, and names each parser that cannot, with its error.
 export function buildEachSheet(pages, options) {
   const resolved = buildOptions(pages, options);
   const sheets = [];
+  const ended = [];
   const failures = [];
   for (const parser of PARSERS) {
     try {
-      sheets.push(buildSheet(parser, pages, resolved).sheet);
+      const built = buildSheet(parser, pages, resolved);
+      sheets.push(built.sheet);
+      ended.push(...built.ended);
     } catch (error) {
       failures.push({ provider: parser.META.sheet, message: error.message });
     }
   }
-  return { sheets, failures };
+  return { sheets, ended, failures };
 }
 
-// A unit price that ends on a date with no row of the same model, tier, region and class starting that day.
-// From that day the sheet names no price for the model, so its fallback prices it.
+const rateOf = (row) => [row.ModelId, row.ServiceTier, row.RegionId, row.TokenClass, row.PricingUnit].join(' ');
+const sharesContext = (a, b) =>
+  Math.max(a.ContextTierMinInputTokens ?? -1, b.ContextTierMinInputTokens ?? -1) <
+  Math.min(a.ContextTierMaxInputTokens ?? Infinity, b.ContextTierMaxInputTokens ?? Infinity);
+
+// Each unit price that ends on a date, with the rows that follow it: the same model, tier, region, class
+// and context range, starting on that day.
+export function priceEndings(sheets) {
+  return sheets.flatMap(({ Provider, rows }) => {
+    const prices = rows.filter(({ RowType }) => RowType === 'unit_price');
+    return prices
+      .filter(({ EffectiveEnd }) => EffectiveEnd !== null)
+      .map((row) => ({
+        provider: Provider,
+        row,
+        followers: prices.filter(
+          (next) =>
+            next.EffectiveStart === row.EffectiveEnd && rateOf(next) === rateOf(row) && sharesContext(next, row),
+        ),
+      }));
+  });
+}
+
+// A unit price that ends on a date with no row following it. From that day the sheet names no price
+// for the model, so its fallback prices it.
 export function pricesEndingUnfollowed(sheets) {
   const found = new Map();
-  for (const { Provider, rows } of sheets) {
-    const prices = rows.filter(({ RowType }) => RowType === 'unit_price');
-    const rate = (row) => [row.ModelId, row.ServiceTier, row.RegionId, row.TokenClass, row.PricingUnit].join(' ');
-    const starts = new Set(prices.map((row) => `${rate(row)} ${row.EffectiveStart}`));
-    for (const { ModelId, EffectiveEnd, ...row } of prices) {
-      if (EffectiveEnd === null || starts.has(`${rate({ ModelId, ...row })} ${EffectiveEnd}`)) continue;
-      found.set(`${Provider} ${ModelId} ${EffectiveEnd}`, { provider: Provider, model: ModelId, from: EffectiveEnd });
-    }
+  for (const { provider, row, followers } of priceEndings(sheets)) {
+    if (followers.length > 0) continue;
+    const { ModelId: model, EffectiveEnd: from } = row;
+    found.set(`${provider} ${model} ${from}`, { provider, model, from });
   }
   return [...found.values()];
 }
 
+// The models whose every unit price ends with no row following it, and the day the last of them ends.
+export function modelsEndingWhole(sheets) {
+  const unfollowed = new Set(
+    priceEndings(sheets)
+      .filter(({ followers }) => followers.length === 0)
+      .map(({ row }) => row),
+  );
+  return sheets.flatMap(({ Provider, rows }) => {
+    const byModel = new Map();
+    for (const row of rows.filter(({ RowType }) => RowType === 'unit_price'))
+      byModel.set(row.ModelId, [...(byModel.get(row.ModelId) ?? []), row]);
+    return [...byModel]
+      .filter(([, prices]) => prices.every((row) => unfollowed.has(row)))
+      .map(([model, prices]) => ({
+        provider: Provider,
+        model,
+        from: prices
+          .map(({ EffectiveEnd }) => EffectiveEnd)
+          .sort()
+          .at(-1),
+      }));
+  });
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const daysFrom = (from, to) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS);
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+// The days of warning the ending check gives before a price lapses.
+export const ENDING_WINDOW_DAYS = 14;
+
+function lapseLine({ provider, model, from, daysLeft }) {
+  const after = `The fallback prices the model from ${from} until a sheet carries a later price.`;
+  if (daysLeft > 0)
+    return `${provider} ${model}: its price ends in ${plural(daysLeft, 'day')}, with no later price. Read the page again on ${from}. ${after}`;
+  const ago = daysLeft === 0 ? 'today' : `${plural(-daysLeft, 'day')} ago`;
+  return `${provider} ${model}: its price has ended, ${ago}, with no later price. Read the page again today. ${after}`;
+}
+
+// Each price that ends within `days` of the day `on` with no later price, one line per model and day, naming
+// the days left before the fallback prices the model. A price that has already ended has none left. A price that
+// had ended by its sheet's own date was known when the release was built, and its report names the model.
+export function endingCheck(sheets, on, days = ENDING_WINDOW_DAYS) {
+  const sheetDate = new Map(sheets.map(({ Provider, SheetDate }) => [Provider, SheetDate]));
+  const lapsing = pricesEndingUnfollowed(sheets)
+    .filter(({ provider, from }) => from > sheetDate.get(provider))
+    .map((ending) => ({ ...ending, daysLeft: daysFrom(on, ending.from) }))
+    .filter(({ daysLeft }) => daysLeft <= days)
+    .sort((a, b) => a.daysLeft - b.daysLeft || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+  return {
+    lines: lapsing.map(lapseLine),
+    summary: `${plural(lapsing.length, 'model')} ${lapsing.length === 1 ? 'loses' : 'lose'} a price with nothing after it. A new release carries the price that follows, or the fallback prices the model from the day shown.`,
+  };
+}
+
 // A start the page does not state is the day it was read, so it is left out of a comparison between two readings.
-// A row kept from an earlier release keeps that release's retrieval date.
+// A row kept from an earlier release keeps that release's retrieval date. A dated SkuPriceId states its start.
 const comparable = (sheets) =>
   sheets.map((sheet) => ({
     ...sheet,
     rows: sheet.rows.map(({ EffectiveStart, ...row }) =>
-      [row.RetrievalDate, sheet.SheetDate].includes(EffectiveStart) ? row : { ...row, EffectiveStart },
+      [row.RetrievalDate, sheet.SheetDate].includes(EffectiveStart) &&
+      !row.SkuPriceId.endsWith(`:from-${EffectiveStart}`)
+        ? row
+        : { ...row, EffectiveStart },
     ),
   }));
 

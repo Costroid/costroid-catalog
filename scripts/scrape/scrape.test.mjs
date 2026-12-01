@@ -18,8 +18,11 @@ import {
   buildSheets,
   CATALOG_VERSION,
   compareVersions,
+  endingCheck,
   loadPages,
   loadSources,
+  modelsEndingWhole,
+  priceEndings,
   pricesEndingUnfollowed,
   readRelease,
   releaseBefore,
@@ -461,6 +464,36 @@ describe('parsers on hand-written pages', () => {
     );
   });
 
+  test('reads a healthcare model configuration that a promotion sentence names', () => {
+    const specialized = [
+      '| <a id="healthcare-model-configurations"></a>Healthcare model configurations | gpt-6.2-sol-healthcare (short context) | $2.00 | $10.00 | $0.10 | $2.50 | $5.00 |',
+      '| Healthcare model configurations | gpt-6.2-sol-healthcare (long context) | $4.00 | $15.00 | $0.20 | $5.00 | $10.00 |',
+    ];
+    const rows = parseOpenai(
+      openaiPage({
+        specialized,
+        lawPromotion:
+          'GPT-6 Astra for Law and GPT-6.2 Sol Healthcare promotional pricing is available at least through December 31, 2026.',
+      }),
+    );
+    const short = handRow(rows, 'openai:gpt-6.2-sol-healthcare:global:standard:to-272000:output');
+    assert.equal(short.ListUnitPrice, '10.00');
+    assert.equal(short.EffectiveEnd, '2027-01-01');
+    assert.equal(short.ModelStatus, 'unstated');
+    assert.equal(
+      handRow(rows, 'openai:gpt-6.2-sol-healthcare:global:standard:over-272000:cache_write_12h').ListUnitPrice,
+      '10.00',
+    );
+    assert.equal(handRow(rows, 'openai:gpt-6-astra-law:global:standard:all:output').EffectiveEnd, '2027-01-01');
+    const unknown = specialized.map((line) =>
+      line.replaceAll('Healthcare model configurations', 'Finance model configurations'),
+    );
+    assert.throws(
+      () => parseOpenai(openaiPage({ specialized: unknown })),
+      /unknown category "Finance model configurations"/,
+    );
+  });
+
   test('a promotion the page no longer mentions leaves its model priced with no end', () => {
     const rows = parseOpenai(openaiPage({ solPromotion: null, lawPromotion: null }));
     const sol = handRow(rows, 'openai:gpt-5.6-sol:global:standard:to-272000:input_uncached');
@@ -716,59 +749,151 @@ describe('parsers on hand-written pages', () => {
   });
 
   const cursorPage = [
-    '| Model | Provider | Input | Cache write | Cache read | Output | US data residency | Notes |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- |',
-    '| [Grok 4.7](https://x.ai) | Cursor | $2 | - | $0.5 | $6 | Yes | Long context (>256k input tokens) is billed at 2x standard rates, up to 500k |',
-    '| [Grok 4.7 500k](https://x.ai) | Cursor | $4 | - | $1 | $12 | Yes | Long context (>256k input tokens) is billed at 2x standard rates, up to 500k |',
-    '| [Composer Mini](https://cursor.com) | Cursor | $0.05 | - | $0.005 | $0.2 | No | |',
+    '# Models & pricing',
     '',
-    'Third-party models:',
+    '* **Plus.** Agent with the included models at fixed settings.',
     '',
-    '| Model | Provider | Input | Cache write | Cache read | Output | US data residency | Notes |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- |',
-    '| [Claude Haiku 5.5](https://anthropic.com) | Anthropic | $0.1 | $0.125 | $0.01 | $0.5 | Yes | |',
-    '| [GPT-5.4 Nano](https://openai.com) | OpenAI | $0.2 | - | $0.02 | $1.25 | No | |',
-    '| [GPT-5.4 Nano (Fast)](https://openai.com) | OpenAI | $0.4 | - | $0.12 | $2.5 | No | |',
-    '| [Claude Opus 5.5](https://anthropic.com) | Anthropic | $5 | $6.25 | $0.5 | $25 | Yes | |',
+    '### Included models',
+    '',
+    '* Grok 4.7 (SpaceXSI): input $2/M, cache write -, cache read $0.5/M, output $6/M',
+    '',
+    '* Grok 4.7 (Fast) (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M',
+    '',
+    '* Grok 4.7 500k (SpaceXSI): input $4/M, cache write -, cache read $1/M, output $12/M',
+    '',
+    '* Composer Mini (SpaceXSI): input $0.05/M, cache write -, cache read $0.005/M, output $0.2/M',
+    '',
+    '### Model pricing',
+    '',
+    '* Claude Haiku 5.5 (Anthropic): input $0.1/M, cache write $0.125/M, cache read $0.01/M, output $0.5/M',
+    '',
+    '* Claude Opus 5.5 (Anthropic): input $5/M, cache write $6.25/M, cache read $0.5/M, output $25/M',
+    '',
+    '### Older models',
+    '',
+    '* Claude 4 Sonnet 1M (Anthropic): input $6/M, cache write $7.5/M, cache read $0.6/M, output $22.5/M',
+    '',
+    '* Claude Opus 4.7 (fast mode) (Anthropic): input $30/M, cache write $37.5/M, cache read $3/M, output $150/M',
+    '',
+    '## Top-ups and spending caps',
+    '',
+    '* **Third-party models**, from the first request, at API list price.',
     '',
     'Opting in to regional data residency incurs a 10% uplift on Model pricing for eligible Models.',
     '',
     "Max Mode is billed at the model's API rate plus 20%.",
     '',
-    'Eligible third-party model requests include a Cursor Token Rate of $0.25 per million tokens.',
+    'Eligible third-party model requests include a Grok Build Token Rate of $0.25 per million tokens.',
     '',
-    'The Cursor Token Rate also does not apply to third-party models whose cache-read price is strictly below $0.10 per million tokens across every pricing tier. This exemption also applies when you use your own API key.',
+    'The Grok Build Token Rate also does not apply to third-party models whose cache-read price is strictly below $0.10 per million tokens across every pricing tier. This exemption also applies when you use your own API key.',
     '',
   ].join('\n');
   const parseCursor = (text) =>
     cursorParser.parse({ 'cursor-pricing': handWritten(text) }, factoryFor(cursorParser.META)).rows;
 
-  test('reads the Cursor Token Rate exemption rule', () => {
+  test('reads the token rate and its exemption rule under the name the page gives', () => {
     const rate = handRow(parseCursor(cursorPage), 'cursor:additive:cursor-token-rate');
+    assert.equal(rate.RateName, 'Grok Build Token Rate');
+    assert.equal(rate.ListUnitPrice, '0.25');
     assert.deepEqual(rate.ExcludedModels, ['claude-haiku-5.5']);
     assert.match(rate.Condition, /below USD 0\.10 per 1M tokens on every row/);
-    const listed = cursorPage.replace(/The Cursor Token Rate also does not apply[^\n]*/, 'These models are excluded:');
-    assert.throws(() => parseCursor(listed), /Cursor Token Rate exemption not found/);
+    const listed = cursorPage.replace(
+      /The Grok Build Token Rate also does not apply[^\n]*/,
+      'These models are excluded:',
+    );
+    assert.throws(() => parseCursor(listed), /Grok Build Token Rate exemption not found/);
   });
 
-  test('prices a plain row up to where its long context starts', () => {
+  test('carries a 500k or 1M variant as a model of its own name', () => {
     const rows = parseCursor(cursorPage);
-    assert.equal(handRow(rows, 'cursor:grok-4.7:global:standard:to-256000:input_uncached').ListUnitPrice, '2');
-    assert.equal(
-      handRow(rows, 'cursor:grok-4.7:global:standard:over-256000-to-500000:input_uncached').ListUnitPrice,
-      '4',
+    const plain = handRow(rows, 'cursor:grok-4.7:global:standard:all:input_uncached');
+    assert.equal(plain.ListUnitPrice, '2');
+    assert.equal(plain.ModelPublisher, 'SpaceXSI');
+    assert.equal(handRow(rows, 'cursor:grok-4.7-500k:global:standard:all:input_uncached').ListUnitPrice, '4');
+    assert.equal(handRow(rows, 'cursor:grok-4.7:global:fast:all:output').ListUnitPrice, '12');
+    assert.equal(handRow(rows, 'cursor:claude-4-sonnet-1m:global:standard:all:output').ListUnitPrice, '22.5');
+    assert.equal(handRow(rows, 'cursor:claude-opus-4.7:global:fast:all:cache_write_unspecified').ListUnitPrice, '37.5');
+    assert.equal(handRow(rows, 'cursor:composer-mini:global:standard:all:cache_write_unspecified'), undefined);
+    assert.ok(
+      !rows.some(
+        ({ ContextTierMinInputTokens, ContextTierMaxInputTokens }) =>
+          ContextTierMinInputTokens ?? ContextTierMaxInputTokens,
+      ),
     );
-    assert.equal(handRow(rows, 'cursor:grok-4.7:global:standard:all:input_uncached'), undefined);
-    assert.equal(handRow(rows, 'cursor:composer-mini:global:standard:all:input_uncached').ListUnitPrice, '0.05');
   });
-  const datedCursorPage = cursorPage.replace(
-    '| [Claude Opus 5.5]',
-    [
-      '| [Gemini 4 Carbon](https://google.com) | Google | $2 | - | $0.1 | $10 | No | Introductory pricing through November 30, 2026. From December 1, 2026: $4 input, $0.20 cache read, $20 output per 1M tokens |',
-      '| [GPT-5.6 Sol](https://openai.com) | OpenAI | $4 | $5 | $0.4 | $20 | Yes | Reasoning model; Promotional pricing through November 21, 2026 |',
-      '| [Claude Opus 5.5]',
-    ].join('\n'),
-  );
+
+  // The sheet a page read before it named the variants as models and the eligible models elsewhere.
+  const cursorEarlier = () => {
+    const factory = factoryFor(cursorParser.META);
+    const source = handWritten('');
+    const price = (fields) =>
+      factory.price(source, { ModelIdBasis: 'display_name_slug', ModelPublisher: 'Cursor', ...fields });
+    const grok = (range, prices) =>
+      ['input_uncached', 'cache_read', 'output'].map((TokenClass, at) =>
+        price({ ModelId: 'grok-4.7', ModelName: 'Grok 4.7', ...range, TokenClass, ListUnitPrice: prices[at] }),
+      );
+    return {
+      rows: [
+        ...grok({ ContextTierMaxInputTokens: 256000 }, ['2', '0.5', '6']),
+        ...grok({ ContextTierMinInputTokens: 256000, ContextTierMaxInputTokens: 500000 }, ['4', '1', '12']),
+        factory.multiplier(source, {
+          key: 'data-residency-us',
+          ModifierKind: 'data_residency',
+          RegionId: 'us',
+          Multiplier: '1.1',
+          AppliesToModels: ['claude-opus-5.5', 'gpt-5.4-nano'],
+        }),
+        factory.additiveRate(source, {
+          key: 'cursor-token-rate',
+          RateName: 'Cursor Token Rate',
+          ListUnitPrice: '0.25',
+          ExcludedModels: ['claude-haiku-5.5', 'gpt-5.4-nano'],
+        }),
+      ],
+    };
+  };
+  const parseCursorAfter = (text, earlier) =>
+    cursorParser.parse({ 'cursor-pricing': handWritten(text) }, factoryFor(cursorParser.META), earlier).rows;
+
+  test('keeps the input-length rows the earlier sheet read while the page prints the same prices', () => {
+    const earlier = cursorEarlier();
+    const rows = parseCursorAfter(cursorPage, earlier);
+    for (const row of earlier.rows.filter(({ ModelId }) => ModelId === 'grok-4.7'))
+      assert.deepEqual(handRow(rows, row.SkuPriceId), row);
+    assert.equal(handRow(rows, 'cursor:grok-4.7:global:standard:all:input_uncached'), undefined);
+    assert.equal(handRow(rows, 'cursor:grok-4.7-500k:global:standard:all:input_uncached').ListUnitPrice, '4');
+    assert.equal(handRow(rows, 'cursor:grok-4.7:global:fast:all:input_uncached').ListUnitPrice, '4');
+    const moved = cursorPage.replace('Grok 4.7 500k (SpaceXSI): input $4/M', 'Grok 4.7 500k (SpaceXSI): input $5/M');
+    assert.throws(
+      () => parseCursorAfter(moved, earlier),
+      /over-256000-to-500000:input_uncached has a new price and the page states no input length where it applies/,
+    );
+  });
+
+  test('keeps the residency multiplier and the exemption of a model the page no longer lists', () => {
+    const earlier = cursorEarlier();
+    const rows = parseCursorAfter(cursorPage, earlier);
+    const residency = earlier.rows.find(({ SkuPriceId }) => SkuPriceId === 'cursor:multiplier:data-residency-us');
+    assert.deepEqual(handRow(rows, 'cursor:multiplier:data-residency-us'), residency);
+    assert.deepEqual(handRow(rows, 'cursor:additive:cursor-token-rate').ExcludedModels, [
+      'claude-haiku-5.5',
+      'gpt-5.4-nano',
+    ]);
+    assert.equal(handRow(parseCursor(cursorPage), 'cursor:multiplier:data-residency-us'), undefined);
+    residency.Multiplier = '1.2';
+    assert.throws(() => parseCursorAfter(cursorPage, earlier), /states a 10% uplift and the earlier sheet 1\.2 times/);
+  });
+
+  test('refuses a Cursor price line it cannot read or finds under an unknown heading', () => {
+    const reworded = cursorPage.replace('output $25/M', 'output $25/M, promotional through November 30, 2026');
+    assert.throws(() => parseCursor(reworded), /unread price line "\* Claude Opus 5\.5 \(Anthropic\)/);
+    const moved = cursorPage.replace('### Older models', '### Preview models');
+    assert.throws(() => parseCursor(moved), /a price line under the unknown heading "Preview models"/);
+    const gone = cursorPage.replace('### Model pricing', '### Third-party model pricing');
+    assert.throws(() => parseCursor(gone), /a price line under the unknown heading "Third-party model pricing"/);
+    const unlisted = cursorPage.replace(/### Model pricing[\s\S]*?### Older models/, '### Older models');
+    assert.throws(() => parseCursor(unlisted), /no "Model pricing" list on the page/);
+  });
 
   test('reads the Specialized models table by its Category column', () => {
     const specialized = [
@@ -915,32 +1040,6 @@ describe('parsers on hand-written pages', () => {
     assert.throws(() => parseCopilot(gap), /ends its promotion on 2026-12-01 and states a price from 2026-12-02/);
   });
 
-  test('reads a dated price and the price after it from a Cursor note', () => {
-    const rows = parseCursor(datedCursorPage);
-    const sol = handRow(rows, 'cursor:gpt-5.6-sol:global:standard:all:output');
-    assert.equal(sol.EffectiveEnd, '2026-11-22');
-    assert.equal(sol.Note, 'Promotional price. The page states no price after it ends.');
-    assert.equal(handRow(rows, 'cursor:gemini-4-carbon:global:standard:all:input_uncached').EffectiveEnd, '2026-12-01');
-    assert.equal(
-      handRow(rows, 'cursor:gemini-4-carbon:global:standard:all:input_uncached:from-2026-12-01').ListUnitPrice,
-      '4',
-    );
-    assert.equal(
-      handRow(rows, 'cursor:gemini-4-carbon:global:standard:all:cache_read:from-2026-12-01').ListUnitPrice,
-      '0.20',
-    );
-    assert.equal(
-      handRow(rows, 'cursor:gemini-4-carbon:global:standard:all:output:from-2026-12-01').ListUnitPrice,
-      '20',
-    );
-    assert.equal(handRow(rows, 'cursor:claude-opus-5.5:global:standard:all:output').EffectiveEnd, null);
-    const reworded = datedCursorPage.replace(
-      'Promotional pricing through November 21, 2026',
-      'Promotional pricing ends November 21, 2026',
-    );
-    assert.throws(() => parseCursor(reworded), /unread date in the note/);
-  });
-
   test('a price that ends with no later price is named with the day the fallback takes over', () => {
     const openai = { Provider: 'openai', rows: parseOpenai(openaiPage()) };
     const copilot = { Provider: 'github-copilot', rows: parseCopilot(copilotPage()) };
@@ -951,6 +1050,75 @@ describe('parsers on hand-written pages', () => {
     ]);
     const google = { Provider: 'google', rows: parseGoogle(reroutePage()) };
     assert.deepEqual(pricesEndingUnfollowed([google]), []);
+  });
+
+  test('each price that ends is listed with the row that starts on its day', () => {
+    const copilot = { Provider: 'github-copilot', rows: parseCopilot(copilotPage()) };
+    const endings = priceEndings([copilot]).map(({ row, followers }) => [
+      row.SkuPriceId,
+      followers.map(({ SkuPriceId }) => SkuPriceId),
+    ]);
+    assert.deepEqual(endings, [
+      ['github-copilot:gemini-4-argon:global:standard:all:input_uncached', []],
+      ['github-copilot:gemini-4-argon:global:standard:all:cache_read', []],
+      ['github-copilot:gemini-4-argon:global:standard:all:output', []],
+      [
+        'github-copilot:gemini-4-carbon:global:standard:all:input_uncached',
+        ['github-copilot:gemini-4-carbon:global:standard:all:input_uncached:from-2026-12-01'],
+      ],
+      [
+        'github-copilot:gemini-4-carbon:global:standard:all:cache_read',
+        ['github-copilot:gemini-4-carbon:global:standard:all:cache_read:from-2026-12-01'],
+      ],
+      [
+        'github-copilot:gemini-4-carbon:global:standard:all:output',
+        ['github-copilot:gemini-4-carbon:global:standard:all:output:from-2026-12-01'],
+      ],
+    ]);
+    assert.deepEqual(modelsEndingWhole([copilot]), [
+      { provider: 'github-copilot', model: 'gemini-4-argon', from: '2026-12-01' },
+    ]);
+    const factory = factoryFor(openaiParser.META);
+    const rate = (fields) =>
+      factory.price(handWritten(''), { ModelId: 'gpt-x', TokenClass: 'output', ListUnitPrice: '10.00', ...fields });
+    const short = { ContextTierMaxInputTokens: 272000 };
+    const long = { ContextTierMinInputTokens: 272000 };
+    const ends = rate({ ...short, EffectiveEnd: '2026-12-01' });
+    const follows = rate({ ...short, EffectiveStart: '2026-12-01' });
+    const longFrom = rate({ ...long, EffectiveStart: '2026-12-01' });
+    const later = rate({ ...short, EffectiveStart: '2027-01-01' });
+    const [entry] = priceEndings([{ Provider: 'openai', rows: [ends, follows, longFrom, later] }]);
+    assert.deepEqual(entry.followers, [follows]);
+    const [alone] = priceEndings([{ Provider: 'openai', rows: [ends, longFrom, later] }]);
+    assert.deepEqual(alone.followers, []);
+  });
+
+  test('a price that ends by the sheet date is carried as the earlier sheet read it, before the price that follows', () => {
+    const pagesOf = (text) => ({
+      'openai-pricing': handWritten(text),
+      'openai-reasoning': handWritten('Reasoning tokens are billed as [output tokens](/docs/pricing).'),
+    });
+    const earlier = buildEachSheet(pagesOf(openaiPage()), { previous: [], sheetDate: '2026-11-21' }).sheets;
+    const listed = openaiPage({ solPromotion: null }).replace(
+      '| gpt-5.6-sol | $4.00 | $8.00 | $20.00 |',
+      '| gpt-5.6-sol | $5.00 | $8.00 | $30.00 |',
+    );
+    const { sheets: built, ended } = buildEachSheet(pagesOf(listed), { previous: earlier, sheetDate: '2026-12-01' });
+    const rows = built[0].rows;
+    const id = 'openai:gpt-5.6-sol:global:standard:to-272000:output';
+    const promotion = handRow(rows, id);
+    assert.deepEqual(promotion, handRow(earlier[0].rows, id));
+    assert.equal(promotion.EffectiveStart, '2026-11-21');
+    assert.equal(promotion.EffectiveEnd, '2026-12-01');
+    const list = handRow(rows, `${id}:from-2026-12-01`);
+    assert.equal(list.ListUnitPrice, '30.00');
+    assert.equal(list.EffectiveStart, '2026-12-01');
+    assert.ok(rows.indexOf(promotion) < rows.indexOf(list));
+    assert.deepEqual(overlapProblems(built[0]), []);
+    assert.deepEqual(ended, []);
+    const fresh = buildEachSheet(pagesOf(openaiPage()), { previous: [], sheetDate: '2026-12-01' });
+    assert.ok(!fresh.sheets[0].rows.some(({ ModelId }) => ModelId === 'gpt-5.6-sol'));
+    assert.equal(fresh.ended.length, 6);
   });
 
   test('a page no parser reads leaves the other sheets to build', () => {
@@ -1142,6 +1310,118 @@ describe('the build script', () => {
   });
 });
 
+describe('the ending check', () => {
+  const factory = factoryFor(openaiParser.META);
+  const source = handWritten('');
+  const sheetOf = (...rows) => [{ Provider: 'openai', SheetDate: SHEET_DATE, rows }];
+  const ending = (EffectiveEnd) =>
+    factory.price(source, { ModelId: 'gpt-x', TokenClass: 'output', ListUnitPrice: '10.00', EffectiveEnd });
+  const following = (EffectiveStart) =>
+    factory.price(source, { ModelId: 'gpt-x', TokenClass: 'output', ListUnitPrice: '12.00', EffectiveStart });
+  const ON = '2026-11-25';
+
+  test('a price that ends in 10 days with no later price fails the ending check', () => {
+    const { lines, summary } = endingCheck(sheetOf(ending('2026-12-05')), ON);
+    assert.deepEqual(lines, [
+      'openai gpt-x: its price ends in 10 days, with no later price. Read the page again on 2026-12-05. The fallback prices the model from 2026-12-05 until a sheet carries a later price.',
+    ]);
+    assert.equal(
+      summary,
+      '1 model loses a price with nothing after it. A new release carries the price that follows, or the fallback prices the model from the day shown.',
+    );
+  });
+
+  test('a price that ends in 10 days with a later price passes the ending check', () => {
+    assert.deepEqual(endingCheck(sheetOf(ending('2026-12-05'), following('2026-12-05')), ON).lines, []);
+    const elsewhere = factory.price(source, {
+      ModelId: 'gpt-x',
+      ServiceTier: 'batch',
+      TokenClass: 'output',
+      ListUnitPrice: '6.00',
+      EffectiveStart: '2026-12-05',
+    });
+    assert.equal(endingCheck(sheetOf(ending('2026-12-05'), elsewhere), ON).lines.length, 1);
+  });
+
+  test('a price that ends in 30 days passes the ending check', () => {
+    assert.deepEqual(endingCheck(sheetOf(ending('2026-12-25')), ON).lines, []);
+    assert.equal(endingCheck(sheetOf(ending('2026-12-25')), '2026-12-11').lines.length, 1);
+  });
+
+  test('a price that ended with no later price fails the ending check and says it has ended', () => {
+    assert.deepEqual(endingCheck(sheetOf(ending('2026-11-22')), ON).lines, [
+      'openai gpt-x: its price has ended, 3 days ago, with no later price. Read the page again today. The fallback prices the model from 2026-11-22 until a sheet carries a later price.',
+    ]);
+    assert.match(endingCheck(sheetOf(ending(ON)), ON).lines[0], /has ended, today, with no later price/);
+  });
+
+  test('a price that had ended by its own sheet date is left to the release report, not the ending check', () => {
+    const built = [{ Provider: 'openai', SheetDate: '2026-11-22', rows: [ending('2026-11-22')] }];
+    assert.deepEqual(endingCheck(built, ON).lines, []);
+    assert.deepEqual(modelsEndingWhole(built), [{ provider: 'openai', model: 'gpt-x', from: '2026-11-22' }]);
+  });
+
+  test('the watch ending check fails on release 0.4.3 as of 2026-11-25 and passes on 0.4.4', () => {
+    const check = (...args) => spawnSync(process.execPath, [BUILD, '--ending', ...args], { encoding: 'utf8' });
+    const before = check('--version', '0.4.3', '--on', '2026-11-25');
+    assert.equal(before.status, 1);
+    assert.match(
+      before.stdout,
+      /^openai gpt-5\.6-sol: its price ends in 6 days, with no later price\. Read the page again on 2026-12-01\. The fallback prices the model from 2026-12-01 until a sheet carries a later price\.$/m,
+    );
+    assert.match(before.stdout, /^cursor gpt-5\.6-sol: its price has ended, 3 days ago, with no later price\./m);
+    const after = check('--version', '0.4.4', '--on', '2026-12-01');
+    assert.equal(after.status, 0, after.stdout);
+    assert.equal(after.stdout, 'No price of 0.4.4 ends within 14 days of 2026-12-01 without a later price.\n');
+    assert.equal(check('--on', '2026-02-30').status, 2);
+  });
+});
+
+describe('release 0.4.4 read as Costroid reads it', () => {
+  // Costroid takes the first unit_price row that holds on the request's day. A row that starts on or before
+  // its sheet's date holds from any day, since a pinned release prices every request; a later start holds from itself.
+  const costroidRate = (sheet, { model, tokenClass, day, inputTokens = 1000, tier = 'standard' }) =>
+    sheet.rows.find(
+      (row) =>
+        row.RowType === 'unit_price' &&
+        row.ModelId === model &&
+        row.TokenClass === tokenClass &&
+        row.ServiceTier === tier &&
+        row.RegionId === 'global' &&
+        (row.EffectiveStart <= sheet.SheetDate || day >= row.EffectiveStart) &&
+        (row.EffectiveEnd === null || day < row.EffectiveEnd) &&
+        (row.ContextTierMinInputTokens === null || inputTokens > row.ContextTierMinInputTokens) &&
+        (row.ContextTierMaxInputTokens === null || inputTokens <= row.ContextTierMaxInputTokens),
+    );
+  const openai = readRelease('0.4.4').find(({ Provider }) => Provider === 'openai');
+
+  test('prices Claude Opus 4.8 fast mode on 2026-11-30 and not on 2026-12-01', () => {
+    const anthropic = readRelease('0.4.4').find(({ Provider }) => Provider === 'anthropic');
+    const fast = (day) =>
+      costroidRate(anthropic, { model: 'claude-opus-4-8', tokenClass: 'input_uncached', day, tier: 'fast' });
+    assert.equal(fast('2026-11-30').ListUnitPrice, '10');
+    assert.equal(fast('2026-11-30').Note, 'The page read 2026-12-01 no longer lists fast mode for this model.');
+    assert.equal(fast('2026-12-01'), undefined);
+    assert.equal(
+      costroidRate(anthropic, { model: 'claude-opus-4-8', tokenClass: 'output', day: '2026-12-01' }).ListUnitPrice,
+      '25',
+    );
+  });
+
+  test('prices GPT-5.6 Sol at its promotion on 2026-11-30 and at its list price on 2026-12-01', () => {
+    const on = (day, tokenClass) => costroidRate(openai, { model: 'gpt-5.6-sol', tokenClass, day }).ListUnitPrice;
+    assert.equal(on('2026-11-25', 'input_uncached'), '4.00');
+    assert.equal(on('2026-11-30', 'input_uncached'), '4.00');
+    assert.equal(on('2026-11-30', 'output'), '20.00');
+    assert.equal(on('2026-12-01', 'input_uncached'), '5.00');
+    assert.equal(on('2026-12-01', 'output'), '30.00');
+    const fast = (day) =>
+      costroidRate(openai, { model: 'gpt-5.6-sol', tokenClass: 'output', day, tier: 'fast', inputTokens: 300000 });
+    assert.equal(fast('2026-11-30').ListUnitPrice, '60.00');
+    assert.equal(fast('2026-12-01').ListUnitPrice, '90.00');
+  });
+});
+
 describe('markdown and decimals', () => {
   test('moneyOf keeps the published digits', () => {
     assert.equal(moneyOf('$12.50 / MTok'), '12.50');
@@ -1214,16 +1494,16 @@ describe('Anthropic sheet, read against the page by hand', needsPages, () => {
   test('carries batch and fast rows only where the page prints them', () => {
     assert.equal(price('anthropic', 'claude-opus-5-5', 'input_uncached', { ServiceTier: 'batch' }), '2');
     assert.equal(price('anthropic', 'claude-opus-5-5', 'output', { ServiceTier: 'fast' }), '40');
-    assert.equal(price('anthropic', 'claude-opus-4-8', 'input_uncached', { ServiceTier: 'fast' }), '10');
+    assert.equal(price('anthropic', 'claude-opus-5', 'input_uncached', { ServiceTier: 'fast' }), '10');
+    assert.equal(rowById('anthropic:claude-opus-4-8:global:fast:all:input_uncached').EffectiveEnd, '2026-12-01');
     const fastModels = new Set(
       sheet('anthropic')
-        .rows.filter((row) => row.ServiceTier === 'fast')
+        .rows.filter((row) => row.ServiceTier === 'fast' && row.EffectiveEnd === null)
         .map((row) => row.ModelId),
     );
     assert.deepEqual([...fastModels].sort(), [
       'claude-fable-5-2',
       'claude-mythos-5-2',
-      'claude-opus-4-8',
       'claude-opus-5',
       'claude-opus-5-5',
     ]);
@@ -1232,7 +1512,8 @@ describe('Anthropic sheet, read against the page by hand', needsPages, () => {
 
   test('takes ids and status from the model status page', () => {
     assert.equal(priceOf('anthropic', 'claude-opus-4-20250514', 'input_uncached').ModelStatus, 'retired');
-    assert.equal(priceOf('anthropic', 'claude-sonnet-4-5-20250929', 'output').ModelStatus, 'deprecated');
+    assert.equal(priceOf('anthropic', 'claude-sonnet-4-5-20250929', 'output').ModelStatus, 'retired');
+    assert.equal(priceOf('anthropic', 'claude-opus-4-5-20251101', 'output').ModelStatus, 'deprecated');
     assert.equal(priceOf('anthropic', 'claude-mythos-5-1', 'output').ModelStatus, 'limited');
   });
 
@@ -1347,11 +1628,17 @@ describe('OpenAI sheet, read against the page by hand', needsPages, () => {
     assert.equal(rowById('openai:gpt-5.5-pro:global:batch:over-272000:input_uncached'), undefined);
   });
 
-  test('a model listed in two sections is one row, ending with its promotion', () => {
-    const sol = priceOf('openai', 'gpt-5.6-sol', 'input_uncached', short);
-    assert.equal(sol.ListUnitPrice, '4.00');
-    assert.equal(sol.Note, 'Promotional price, available until November 30, 2026.');
-    assert.equal(sol.EffectiveEnd, '2026-12-01');
+  test('carries GPT-5.6 Sol at its promotion to November 30, 2026 and at its list price from December 1', () => {
+    const promotion = priceOf('openai', 'gpt-5.6-sol', 'input_uncached', { ...short, EffectiveEnd: '2026-12-01' });
+    assert.equal(promotion.ListUnitPrice, '4.00');
+    assert.equal(promotion.Note, 'Promotional price, available until November 30, 2026.');
+    const list = priceOf('openai', 'gpt-5.6-sol', 'input_uncached', { ...short, EffectiveStart: '2026-12-01' });
+    assert.equal(list.SkuPriceId, 'openai:gpt-5.6-sol:global:standard:to-272000:input_uncached:from-2026-12-01');
+    assert.equal(list.ListUnitPrice, '5.00');
+    assert.equal(list.EffectiveEnd, null);
+    assert.equal(list.Note, undefined);
+    assert.equal(price('openai', 'gpt-5.6-sol', 'output', { ...long, EffectiveStart: '2026-12-01' }), '45.00');
+    assert.ok(!pages['openai-pricing'].text.includes('GPT-5.6 Sol’s promotional'));
   });
 
   test('reads no fine-tuned price as a base price', () => {
@@ -1514,14 +1801,20 @@ describe('Copilot sheet, read against the page by hand', needsPages, () => {
 });
 
 describe('Cursor sheet, read against the page by hand', needsPages, () => {
-  test('reads a windowed model as a context tier', () => {
-    const plain = priceOf('cursor', 'grok-4.7', 'input_uncached', { ContextTierMinInputTokens: null });
-    assert.equal(plain.ListUnitPrice, '2');
-    assert.equal(plain.ContextTierMaxInputTokens, 256000);
-    const windowed = priceOf('cursor', 'grok-4.7', 'input_uncached', { ContextTierMinInputTokens: 256000 });
-    assert.equal(windowed.ListUnitPrice, '4');
-    assert.equal(windowed.ContextTierMaxInputTokens, 500000);
+  test('carries the 500k and 1M variants as models and keeps the input-length rows 0.4.3 read', () => {
+    const before = readRelease(PREVIOUS).find(({ Provider }) => Provider === 'cursor').rows;
+    const long = priceOf('cursor', 'grok-4.7', 'input_uncached', { ContextTierMinInputTokens: 256000 });
+    assert.equal(long.ListUnitPrice, '4');
+    assert.deepEqual(
+      long,
+      before.find(({ SkuPriceId }) => SkuPriceId === long.SkuPriceId),
+    );
+    assert.equal(price('cursor', 'grok-4.7', 'input_uncached', { ContextTierMaxInputTokens: 256000 }), '2');
     assert.equal(price('cursor', 'claude-4-sonnet', 'output', { ContextTierMinInputTokens: 200000 }), '22.5');
+    assert.equal(price('cursor', 'grok-4.7-500k', 'input_uncached'), '4');
+    assert.equal(price('cursor', 'grok-4.7-500k', 'output', { ServiceTier: 'fast' }), '18');
+    assert.equal(price('cursor', 'claude-4-sonnet-1m', 'output'), '22.5');
+    assert.equal(rowById('cursor:grok-4.7:global:standard:all:input_uncached'), undefined);
   });
 
   test('reads Fast as a tier in all three spellings', () => {
@@ -1537,28 +1830,28 @@ describe('Cursor sheet, read against the page by hand', needsPages, () => {
     assert.ok(row.ExcludedModels.includes('deepseek-v4.1-flash-1017'));
     assert.ok(!row.ExcludedModels.includes('claude-opus-5.5'));
     assert.ok(!row.ExcludedModels.some((id) => id.startsWith('grok') || id.startsWith('composer')));
+    assert.ok(row.ExcludedModels.includes('gpt-5.4-nano'));
   });
 
-  test('ends GPT-5.6 Sol after its promotion and prices Gemini 4 Carbon from December 1, 2026', () => {
+  test('carries GPT-5.6 Sol to its end and Gemini 4 Carbon at the rate the page prints from December 1, 2026', () => {
     assert.equal(priceOf('cursor', 'gpt-5.6-sol', 'output').EffectiveEnd, '2026-11-22');
-    assert.equal(rowById('cursor:gpt-5.6-sol:global:standard:all:output:from-2026-11-22'), undefined);
-    const later = { EffectiveStart: '2026-12-01' };
-    assert.deepEqual(
-      ['input_uncached', 'cache_read', 'output'].map((tokenClass) =>
-        price('cursor', 'gemini-4-carbon', tokenClass, later),
-      ),
-      ['4', '0.20', '20'],
-    );
-    assert.equal(
-      priceOf('cursor', 'gemini-4-carbon', 'input_uncached', { EffectiveEnd: '2026-12-01' }).ListUnitPrice,
-      '2',
-    );
+    const promotion = priceOf('cursor', 'gemini-4-carbon', 'input_uncached', { EffectiveEnd: '2026-12-01' });
+    assert.equal(promotion.ListUnitPrice, '2');
+    assert.equal(promotion.EffectiveStart, '2026-11-21');
+    const later = rowById('cursor:gemini-4-carbon:global:standard:all:input_uncached:from-2026-12-01');
+    assert.equal(later.ListUnitPrice, '2');
+    assert.equal(later.EffectiveEnd, null);
   });
 
-  test('the residency multiplier names only models marked Yes', () => {
-    const { AppliesToModels } = rowById('cursor:multiplier:data-residency-us');
-    assert.ok(AppliesToModels.includes('claude-opus-5.5'));
-    assert.ok(!AppliesToModels.includes('gemini-3.1-pro'));
+  test('keeps the residency multiplier as 0.4.3 read it, as the page names its models elsewhere', () => {
+    const before = readRelease(PREVIOUS).flatMap(({ rows }) => rows);
+    const kept = rowById('cursor:multiplier:data-residency-us');
+    assert.deepEqual(
+      kept,
+      before.find(({ SkuPriceId }) => SkuPriceId === kept.SkuPriceId),
+    );
+    assert.ok(kept.AppliesToModels.includes('claude-opus-5.5'));
+    assert.match(pages['cursor-pricing'].text, /10% uplift on Model pricing for eligible Models/);
   });
 });
 
@@ -1578,7 +1871,19 @@ describe('every sheet', needsPages, () => {
         ['unit_price', 'fee', 'credit_rate', 'additive_rate'].includes(RowType),
       )) {
         const text = byHash.get(row.SourceSha256);
-        if (text === undefined) assert.deepEqual(row, before.get(row.SkuPriceId), `${row.SkuPriceId} is kept as read`);
+        // A price the page stopped listing for a model it still prices is kept as read, ending on the sheet date.
+        const { EffectiveEnd, Note, ...kept } = row;
+        const read = before.get(row.SkuPriceId);
+        if (
+          text === undefined &&
+          EffectiveEnd === sheet(row.SkuPriceId.split(':')[0]).SheetDate &&
+          read.EffectiveEnd === null
+        )
+          assert.deepEqual(
+            kept,
+            Object.fromEntries(Object.entries(read).filter(([field]) => field !== 'EffectiveEnd')),
+          );
+        else if (text === undefined) assert.deepEqual(row, read, `${row.SkuPriceId} is kept as read`);
         else assert.ok(text.includes(`$${row.ListUnitPrice}`), `${row.SkuPriceId} ${row.ListUnitPrice}`);
       }
     }
@@ -1641,8 +1946,8 @@ describe('the scrape job', needsPages, () => {
   test('a page that lost its table stops the build instead of emptying a sheet', () => {
     assert.throws(() => buildSheets(changed('anthropic-pricing', 'Base input tokens', 'Input')), /no table/);
     assert.throws(
-      () => buildSheets(changed('cursor-pricing', /\| US data residency \|/g, '| Residency |')),
-      /expected two model tables/,
+      () => buildSheets(changed('cursor-pricing', /^### Model pricing\n[\s\S]*?(?=^### )/m, '')),
+      /no "Model pricing" list on the page/,
     );
   });
 
@@ -1757,9 +2062,10 @@ describe('the cross-check', needsPages, () => {
       ),
     }));
     const { lite, router } = run(tampered);
-    assert.deepEqual(lite.disagreements, [
-      { id: 'anthropic:claude-opus-5-5:global:standard:all:output', ours: '21', theirs: '20' },
-    ]);
+    assert.deepEqual(
+      lite.disagreements.filter(({ id }) => id.startsWith('anthropic:')),
+      [{ id: 'anthropic:claude-opus-5-5:global:standard:all:output', ours: '21', theirs: '20' }],
+    );
     assert.ok(
       router.disagreements.some(
         ({ id, theirs }) => id.endsWith('claude-opus-5-5:global:standard:all:output') && theirs === '20',

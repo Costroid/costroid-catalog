@@ -1,4 +1,16 @@
 const SOL_UPLIFT = "OpenRouter is 1.1 times OpenAI's figure. The sheet keeps the global rate OpenAI's page prints.";
+const routed = (model, successor) =>
+  `Google routes ${model} to ${successor} from December 1, 2026 and bills it at ${successor} rates. LiteLLM lists the earlier rate of ${model}.`;
+const ROUTED_PRO = routed('gemini-2.5-pro', 'gemini-3.8-flash');
+const ROUTED_FLASH = routed('gemini-2.5-flash', 'gemini-3.5-flash-lite');
+const COPILOT_SOL =
+  "Copilot's page prints the rate of OpenAI's promotion, which OpenAI's page ended on November 30, 2026. The sheet keeps Copilot's figure.";
+const CURSOR_GEMINI_4 =
+  "Cursor's page prints the rate Google's page states through November 30, 2026. The sheet keeps Cursor's figure.";
+const noted = (ids, note) => Object.fromEntries(ids.map((id) => [id, note]));
+const classes = (prefix, scopes, tokenClasses, suffix = '') =>
+  scopes.flatMap((scope) => tokenClasses.map((tokenClass) => `${prefix}:${scope}:${tokenClass}${suffix}`));
+const FROM_DECEMBER = ':from-2026-12-01';
 
 export const NOTES = {
   'openai:gpt-4.1-nano:global:standard:all:cache_read':
@@ -26,4 +38,37 @@ export const NOTES = {
   'cursor:gemini-3.6-flash:global:standard:all:cache_read':
     'Cursor shows the rate Google schedules from January 1, 2027.',
   'cursor:gemini-3.6-flash:global:standard:all:output': 'Cursor shows the rate Google schedules from January 1, 2027.',
+  ...noted(
+    classes(
+      'google:gemini-2.5-pro:global',
+      ['standard:all', 'batch:all', 'flex:all', 'priority:all'],
+      ['input_uncached', 'output', 'cache_read'],
+      FROM_DECEMBER,
+    ),
+    ROUTED_PRO,
+  ),
+  ...noted(
+    classes('google:gemini-2.5-flash:global', ['batch:all', 'flex:all', 'priority:all'], ['cache_read'], FROM_DECEMBER),
+    ROUTED_FLASH,
+  ),
+  ...noted(
+    classes(
+      'github-copilot:gpt-5.6-sol:global:standard',
+      ['to-272000', 'over-272000'],
+      ['input_uncached', 'cache_read', 'cache_write_unspecified', 'output'],
+    ),
+    COPILOT_SOL,
+  ),
+  ...noted(
+    [
+      ...classes('cursor:gemini-4-argon:global', ['standard:all'], ['input_uncached', 'cache_read', 'output']),
+      ...classes(
+        'cursor:gemini-4-carbon:global',
+        ['standard:all'],
+        ['input_uncached', 'cache_read', 'output'],
+        FROM_DECEMBER,
+      ),
+    ],
+    CURSOR_GEMINI_4,
+  ),
 };

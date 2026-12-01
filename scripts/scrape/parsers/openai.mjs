@@ -23,6 +23,7 @@ const PRICED_CATEGORIES = new Set([
   'Life Sciences',
   'Legal',
   'Legal model configurations',
+  'Healthcare model configurations',
   'ChatGPT',
   'Codex',
   'Search',
@@ -69,7 +70,7 @@ function locate(lines, tableLine) {
 }
 
 const DATE = '([A-Z][a-z]+ \\d{1,2}, \\d{4})';
-const MODEL_NAME = 'GPT-\\d+(?:\\.\\d+)? [A-Z][a-z]+(?: for [A-Z][a-z]+)?';
+const MODEL_NAME = 'GPT-\\d+(?:\\.\\d+)? [A-Z][a-z]+(?: for [A-Z][a-z]+| [A-Z][a-z]+)?';
 const NAME_LIST = new RegExp(`^${MODEL_NAME}(?:, ${MODEL_NAME})*(?:,? and ${MODEL_NAME})?$`);
 const PROMOTION = new RegExp(`^(.+?)(?:’s)? promotional pricing is available (until|at least through) ${DATE}\\.$`);
 const PHASES = new RegExp(
@@ -82,7 +83,8 @@ const sentencesWith = (page, words) =>
     .map((sentence) => sentence.trim())
     .filter((sentence) => words.test(sentence));
 
-// "GPT-6 Astra for Law" is the page's name for gpt-6-astra-law. A list that is not all model names stops the build.
+// "GPT-6 Astra for Law" is the page's name for gpt-6-astra-law, and "GPT-6.2 Sol Healthcare" for
+// gpt-6.2-sol-healthcare. A list that is not all model names stops the build.
 function modelIds(names, sentence) {
   if (!NAME_LIST.test(names)) throw new Error(`openai: unread model names in ${JSON.stringify(sentence)}`);
   return names

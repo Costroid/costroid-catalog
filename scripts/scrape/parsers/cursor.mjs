@@ -1,74 +1,64 @@
 import { compareDecimals } from '../lib/decimal.mjs';
-import { dayAfter, isoDate, moneyOf, parseTables, requireMatch, stripMarkup } from '../lib/markdown.mjs';
-import { PROMOTION_NOTE, slug } from './copilot.mjs';
+import { requireMatch } from '../lib/markdown.mjs';
+import { slug } from './copilot.mjs';
 
 export const META = { sheet: 'cursor', serviceProviderName: 'Cursor' };
 
 const CACHE_WRITE = 'cache_write_unspecified';
 
-function readModel(cell, notes) {
-  let name = stripMarkup(cell);
-  const fast = /(?: \(Fast\)| \(fast mode\)| Fast)$/.exec(name);
-  if (fast) name = name.slice(0, fast.index);
-  const tier = fast ? { ServiceTier: 'fast' } : {};
-  const windowed = / (500k|1M)$/.exec(name);
-  if (!windowed) return { name, tier };
-  name = name.slice(0, windowed.index);
-  if (windowed[1] === '500k') {
-    const [, from, to] = requireMatch(
-      notes,
-      /Long context \(>(\d+)k input tokens\).*?up to (\d+)k/,
-      'long context note',
-    );
-    return {
-      name,
-      tier: { ...tier, ContextTierMinInputTokens: Number(from) * 1000, ContextTierMaxInputTokens: Number(to) * 1000 },
-    };
-  }
-  const [, from] = requireMatch(notes, /exceeds (\d+)k tokens/, 'long context note');
-  return { name, tier: { ...tier, ContextTierMinInputTokens: Number(from) * 1000 } };
+// The page lists each model as one line under a heading: "* Grok 4.7 (SpaceXSI): input $2/M, cache write -,
+// cache read $0.5/M, output $6/M". Included models draw from the plan's pool; the others are third-party models.
+const PRICE_LISTS = { 'Included models': 'included', 'Model pricing': 'third-party', 'Older models': 'third-party' };
+const REQUIRED_LISTS = ['Included models', 'Model pricing'];
+const PRICE = '(\\$\\d+(?:\\.\\d+)?\\/M|-)';
+const PRICE_LINE = new RegExp(
+  `^\\* (.+) \\(([^()]+)\\): input ${PRICE}, cache write ${PRICE}, cache read ${PRICE}, output ${PRICE}$`,
+);
+const LOOKS_PRICED = /^\* .*: input \$/;
+const HEADING = /^#{1,6} (.+)$/;
+
+const amountOf = (cell) => (cell === '-' ? null : cell.slice(1, -'/M'.length));
+
+// "Composer 2.5 (Fast)", "Grok 4.7 Fast" and "Claude Opus 4.7 (fast mode)" are the fast tier of a model.
+function readModel(name) {
+  const fast = / \(Fast\)$| \(fast mode\)$| Fast$/.exec(name);
+  return fast ? { name: name.slice(0, fast.index), tier: { ServiceTier: 'fast' } } : { name, tier: {} };
 }
 
-const DATE = '([A-Z][a-z]+ \\d{1,2}, \\d{4})';
-const PROMOTION = new RegExp(`(?:Promotional|Introductory) pricing through ${DATE}`);
-const NEXT_PRICE = new RegExp(`From ${DATE}: ([^;]+?) per 1M tokens`);
-const NEXT_CLASSES = {
-  input: 'input_uncached',
-  'cache write': CACHE_WRITE,
-  'cache read': 'cache_read',
-  output: 'output',
-};
-
-// A note can end a row's price after a date and state the price from the next day. A date the note
-// gives in any other words stops the build.
-function datedPrice(notes) {
-  const promotion = PROMOTION.exec(notes);
-  const next = NEXT_PRICE.exec(notes);
-  const dates = notes.match(new RegExp(DATE, 'g')) ?? [];
-  if (dates.length !== [promotion, next].filter(Boolean).length || (next && !promotion))
-    throw new Error(`cursor: unread date in the note ${JSON.stringify(notes)}`);
-  if (!promotion) return null;
-  const end = dayAfter(isoDate(promotion[1]));
-  if (!next) return { end, next: null };
-  const start = isoDate(next[1]);
-  if (start !== end) throw new Error(`cursor: a note ends a price on ${end} and states the next from ${start}`);
-  const prices = {};
-  for (const part of next[2].split(', ')) {
-    const [, amount, name] = requireMatch(
-      part,
-      /^\$(\d+(?:\.\d+)?) (input|cache write|cache read|output)$/,
-      `price ${JSON.stringify(part)} in a note`,
-    );
-    prices[NEXT_CLASSES[name]] = amount;
+// Each price line with the list it sits in. A price line under a heading the parser does not know stops the build.
+function priceLines(page) {
+  const found = [];
+  const seen = new Set();
+  let heading = null;
+  for (const line of page.split('\n').map((text) => text.trim())) {
+    const marked = HEADING.exec(line);
+    if (marked) {
+      heading = marked[1].trim();
+      if (PRICE_LISTS[heading]) seen.add(heading);
+      continue;
+    }
+    if (!line.startsWith('* ')) continue;
+    const list = PRICE_LISTS[heading];
+    if (!list) {
+      if (LOOKS_PRICED.test(line))
+        throw new Error(`cursor: a price line under the unknown heading ${JSON.stringify(heading)}`);
+      continue;
+    }
+    const match = PRICE_LINE.exec(line);
+    if (!match) throw new Error(`cursor: unread price line ${JSON.stringify(line)}`);
+    found.push({ list, match });
   }
-  return { end, next: { start, prices } };
+  for (const heading of REQUIRED_LISTS) {
+    if (!seen.has(heading)) throw new Error(`cursor: no "${heading}" list on the page`);
+  }
+  return found;
 }
 
 // The page states the exemption as a rule, not a list: every cache-read price of the model below the threshold.
-function exemptModels(rows, below) {
+function exemptModels(rows, thirdParty, below) {
   const cacheReads = new Map();
   for (const row of rows) {
-    if (row.ModelPublisher === 'Cursor' || row.TokenClass !== 'cache_read') continue;
+    if (!thirdParty.has(row.ModelId) || row.TokenClass !== 'cache_read') continue;
     cacheReads.set(row.ModelId, [...(cacheReads.get(row.ModelId) ?? []), row.ListUnitPrice]);
   }
   return [...cacheReads]
@@ -76,77 +66,95 @@ function exemptModels(rows, below) {
     .map(([ModelId]) => ModelId);
 }
 
-export function parse(pages, factory) {
+const VARIANT = / (500k|1M)$/;
+const isRanged = (row) => row.ContextTierMinInputTokens !== null || row.ContextTierMaxInputTokens !== null;
+const unitPrices = (rows) => rows.filter(({ RowType }) => RowType === 'unit_price');
+
+// The page lists a 500k or 1M variant as a model of its own and no longer states the input length where its
+// rate begins. Where the earlier sheet priced the base model by input length, a price never moves because the
+// page went silent: those rows stay as that sheet read them, while the page still prints their prices, the base
+// model's below the range and the variant's above it. A price the page changed, with no range stated, stops the build.
+function keepRanges(rows, earlier) {
+  if (!earlier) return rows;
+  const variants = new Map();
+  for (const row of unitPrices(rows)) {
+    const suffix = VARIANT.exec(row.ModelName);
+    if (suffix) variants.set(`${slug(row.ModelName.slice(0, suffix.index))} ${row.ServiceTier}`, row);
+  }
+  const kept = new Map();
+  for (const row of unitPrices(earlier.rows).filter(isRanged)) {
+    const key = `${row.ModelId} ${row.ServiceTier}`;
+    if (variants.has(key)) kept.set(key, [...(kept.get(key) ?? []), row]);
+  }
+  for (const [key, ranged] of kept) {
+    const [ModelId, tier] = key.split(' ');
+    const variantId = variants.get(key).ModelId;
+    const pagePrice = (id, TokenClass) =>
+      unitPrices(rows).find((row) => row.ModelId === id && row.ServiceTier === tier && row.TokenClass === TokenClass);
+    const base = unitPrices(rows).filter((row) => row.ModelId === ModelId && row.ServiceTier === tier);
+    for (const row of ranged) {
+      const printed = pagePrice(row.ContextTierMinInputTokens === null ? ModelId : variantId, row.TokenClass);
+      if (!printed || compareDecimals(printed.ListUnitPrice, row.ListUnitPrice) !== 0)
+        throw new Error(
+          `cursor: ${row.SkuPriceId} has a new price and the page states no input length where it applies`,
+        );
+    }
+    if (base.some((row) => !ranged.some((range) => range.TokenClass === row.TokenClass)))
+      throw new Error(`cursor: ${ModelId} ${tier} has a token class the earlier sheet did not price by input length`);
+  }
+  const replaced = new Set(kept.keys());
+  return [
+    ...rows.filter((row) => row.RowType !== 'unit_price' || !replaced.has(`${row.ModelId} ${row.ServiceTier}`)),
+    ...[...kept.values()].flat(),
+  ];
+}
+
+// A model the page no longer lists keeps its rows from the earlier sheet, and so keeps the exemption that
+// sheet's rule gave it: its prices did not move, so neither does the rate on top of them.
+function keptExemptions(earlier, rows) {
+  const onPage = new Set(rows.map(({ ModelId }) => ModelId));
+  const rate = earlier?.rows.find(({ SkuPriceId }) => SkuPriceId === 'cursor:additive:cursor-token-rate');
+  return (rate?.ExcludedModels ?? []).filter((ModelId) => !onPage.has(ModelId));
+}
+
+export function parse(pages, factory, earlier) {
   const pricing = pages['cursor-pricing'];
   const page = pricing.text;
-  const tables = parseTables(page).filter(({ header }) => header.includes('US data residency'));
-  if (tables.length !== 2) throw new Error(`cursor: expected two model tables, found ${tables.length}`);
-  const usEligible = new Set();
-  const promoted = new Set();
-  const entries = [];
-
-  for (const table of tables) {
-    for (const row of table.rows) {
-      const { name, tier } = readModel(row.Model, row.Notes);
-      const identity = {
-        ModelId: slug(name),
-        ModelName: name,
-        ModelIdBasis: 'display_name_slug',
-        ModelPublisher: row.Provider,
-        ...tier,
-      };
-      if (row['US data residency'] === 'Yes') usEligible.add(identity.ModelId);
-      const prices = {
-        input_uncached: moneyOf(row.Input),
-        [CACHE_WRITE]: moneyOf(row['Cache write']),
-        cache_read: moneyOf(row['Cache read']),
-        output: moneyOf(row.Output),
-      };
-      const dated = datedPrice(row.Notes);
-      if (dated && !dated.next) promoted.add(name);
-      entries.push({ identity, prices, dated });
-    }
-  }
-
-  // A model with a long-context row prices its plain row up to where the long context starts.
-  const tierKey = ({ ModelId, ServiceTier = 'standard' }) => `${ModelId}:${ServiceTier}`;
-  const longFrom = new Map(
-    entries
-      .filter(({ identity }) => identity.ContextTierMinInputTokens !== undefined)
-      .map(({ identity }) => [tierKey(identity), identity.ContextTierMinInputTokens]),
-  );
-  const rows = entries.flatMap(({ identity, prices, dated }) => {
-    const bounded =
-      identity.ContextTierMinInputTokens === undefined && longFrom.has(tierKey(identity))
-        ? { ...identity, ContextTierMaxInputTokens: longFrom.get(tierKey(identity)) }
-        : identity;
-    const ending = dated ? { EffectiveEnd: dated.end, Note: PROMOTION_NOTE[dated.next ? 'followed' : 'ending'] } : {};
-    const listed = Object.entries(prices)
+  const thirdParty = new Set();
+  const listed = priceLines(page).flatMap(({ list, match }) => {
+    const [, label, publisher, input, cacheWrite, cacheRead, output] = match;
+    const { name, tier } = readModel(label);
+    const identity = {
+      ModelId: slug(name),
+      ModelName: name,
+      ModelIdBasis: 'display_name_slug',
+      ModelPublisher: publisher,
+      ...tier,
+    };
+    if (list === 'third-party') thirdParty.add(identity.ModelId);
+    const prices = {
+      input_uncached: amountOf(input),
+      [CACHE_WRITE]: amountOf(cacheWrite),
+      cache_read: amountOf(cacheRead),
+      output: amountOf(output),
+    };
+    return Object.entries(prices)
       .filter(([, ListUnitPrice]) => ListUnitPrice !== null)
-      .map(([TokenClass, ListUnitPrice]) =>
-        factory.price(pricing, { ...bounded, ...ending, TokenClass, ListUnitPrice }),
-      );
-    const following = Object.entries(dated?.next?.prices ?? {}).map(([TokenClass, ListUnitPrice]) =>
-      factory.price(pricing, { ...bounded, EffectiveStart: dated.next.start, TokenClass, ListUnitPrice }),
-    );
-    return [...listed, ...following];
+      .map(([TokenClass, ListUnitPrice]) => factory.price(pricing, { ...identity, TokenClass, ListUnitPrice }));
   });
+  const rows = keepRanges(listed, earlier);
 
+  // The page states the uplift and names the eligible models on another page, so the multiplier and its
+  // list stay as the earlier sheet read them.
   requireMatch(
     page,
     /Opting in to regional data residency incurs a 10% uplift on Model pricing for eligible Models\./,
     'data residency uplift',
   );
-  rows.push(
-    factory.multiplier(pricing, {
-      key: 'data-residency-us',
-      ModifierKind: 'data_residency',
-      RegionId: 'us',
-      Multiplier: '1.1',
-      AppliesToModels: [...usEligible],
-      Condition: 'Models whose row says US data residency: Yes.',
-    }),
-  );
+  const residency = earlier?.rows.find(({ SkuPriceId }) => SkuPriceId === 'cursor:multiplier:data-residency-us');
+  if (residency && residency.Multiplier !== '1.1')
+    throw new Error(`cursor: the page states a 10% uplift and the earlier sheet ${residency.Multiplier} times`);
+  if (residency) rows.push(residency);
 
   requireMatch(page, /billed at the model's API rate plus 20%/, 'Max Mode rate');
   rows.push(
@@ -158,28 +166,36 @@ export function parse(pages, factory) {
     }),
   );
 
+  const [, rateName, rate] = requireMatch(
+    page,
+    /include a ([A-Z][\w ]* Token Rate) of \$([\d.]+) per million tokens/,
+    'token rate',
+  );
   const exemptBelow = requireMatch(
     page,
-    /The Cursor Token Rate also does not apply to third-party models whose cache-read price is strictly below \$([\d.]+) per million tokens across every pricing tier\./,
-    'Cursor Token Rate exemption',
+    new RegExp(
+      `The ${rateName} also does not apply to third-party models whose cache-read price is strictly below \\$([\\d.]+) per million tokens across every pricing tier\\.`,
+    ),
+    `${rateName} exemption`,
   )[1];
   rows.push(
     factory.additiveRate(pricing, {
       key: 'cursor-token-rate',
-      RateName: 'Cursor Token Rate',
-      ListUnitPrice: requireMatch(page, /a Cursor Token Rate of \$([\d.]+) per million tokens/, 'Cursor Token Rate')[1],
-      ExcludedModels: exemptModels(rows, exemptBelow),
-      Condition: `Teams and Enterprise plans, on eligible third-party models, for input, output and cached tokens, including with your own API key. Never on Cursor models or Cost mode requests. ExcludedModels are the third-party models whose cache read is below USD ${exemptBelow} per 1M tokens on every row, as the page's rule states.`,
+      RateName: rateName,
+      ListUnitPrice: rate,
+      ExcludedModels: [...exemptModels(rows, thirdParty, exemptBelow), ...keptExemptions(earlier, rows)],
+      Condition: `Teams and Enterprise plans, on eligible third-party models, for input, output and cached tokens, including with your own API key. Never on included models or Cost mode requests. ExcludedModels are the third-party models whose cache read is below USD ${exemptBelow} per 1M tokens on every row, as the page's rule states.`,
     }),
   );
 
   return {
     rows,
     omissions: [
-      ...[...promoted].map((name) => ({
-        item: `${name} after its promotion`,
-        reason: 'The page states the promotional price and no later price.',
-      })),
+      {
+        item: 'Where the rates of the 500k and 1M variants begin',
+        reason:
+          'The page lists each variant as a model with its own prices and states no input length where they apply. Each is carried under its own name, and the base model keeps the input-length rows the earlier sheet read.',
+      },
       { item: 'Credit rate', reason: 'The page sells prepaid credit at model rates and states no unit conversion.' },
       {
         item: 'Weekly pool draw-down rates',
@@ -187,13 +203,9 @@ export function parse(pages, factory) {
       },
       {
         item: 'cache_write_5m and cache_write_1h',
-        reason: 'The page publishes one "Cache write" column with no duration. Rows carry cache_write_unspecified.',
+        reason: 'The page publishes one "cache write" price with no duration. Rows carry cache_write_unspecified.',
       },
       { item: 'Batch and reasoning rows', reason: 'Not on the page.' },
-      {
-        item: 'Per-model long-context prices stated only in notes',
-        reason: 'Row notes state multipliers in prose. Only rows with their own figures are carried.',
-      },
     ],
   };
 }
