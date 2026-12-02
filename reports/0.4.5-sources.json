@@ -1,0 +1,98 @@
+[
+  {
+    "id": "anthropic-pricing",
+    "url": "https://platform.claude.com/docs/en/about-claude/pricing.md",
+    "file": "pages/anthropic-pricing.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "8da6d0ec05a9edc167797b6f81cfdd220e07609aaeb41c341a40772f09a5a3d8",
+    "bytes": 41529
+  },
+  {
+    "id": "anthropic-model-status",
+    "url": "https://platform.claude.com/docs/en/about-claude/model-deprecations.md",
+    "file": "pages/anthropic-model-status.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "c234c0e47c52dfa54d54fc6f467be3949ad61a43ab404ae98630d48787c594cb",
+    "bytes": 14458
+  },
+  {
+    "id": "anthropic-thinking",
+    "url": "https://platform.claude.com/docs/en/build-with-claude/thinking.md",
+    "file": "pages/anthropic-thinking.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "2779e873061697542b1b6dc80dea48489d5b8e0bc0b6e89467721f77af6deee1",
+    "bytes": 84965
+  },
+  {
+    "id": "openai-pricing",
+    "url": "https://developers.openai.com/api/docs/pricing.md",
+    "file": "pages/openai-pricing.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "432daad44eba4b9fab3ced8bd72d58c15bbb28080d4e4742dfa0a8644f87e00d",
+    "bytes": 25446
+  },
+  {
+    "id": "openai-reasoning",
+    "url": "https://developers.openai.com/api/docs/guides/reasoning.md",
+    "file": "pages/openai-reasoning.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "1c1b0cfeb6f39ac921f6bef64aae91eff03422c8eb8ab7dec604c67a8e8527bf",
+    "bytes": 75806
+  },
+  {
+    "id": "google-pricing",
+    "url": "https://ai.google.dev/gemini-api/docs/pricing.md.txt",
+    "file": "pages/google-pricing.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "564d4a8f2a79e9e486eaa22c88a30edbaed71d16a5fb64bafabd542f74107860",
+    "bytes": 108792
+  },
+  {
+    "id": "github-copilot-pricing",
+    "url": "https://docs.github.com/api/article/body?pathname=/en/copilot/reference/copilot-billing/models-and-pricing",
+    "file": "pages/github-copilot-pricing.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "d32c43e63be1d8e5bb8fd03f05b72b3590c39dbd0f2f8210c27cc091dbcacc2c",
+    "bytes": 24931
+  },
+  {
+    "id": "github-copilot-legacy-multipliers",
+    "url": "https://docs.github.com/api/article/body?pathname=/en/copilot/reference/copilot-billing/request-based-billing-legacy/model-multipliers-for-annual-plans",
+    "file": "pages/github-copilot-legacy-multipliers.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "7191468007f73d187a6d08cbe687cece4b0b21b98ba309e5171bfcd51e7da3c7",
+    "bytes": 2986
+  },
+  {
+    "id": "github-copilot-legacy-requests",
+    "url": "https://docs.github.com/api/article/body?pathname=/en/copilot/reference/copilot-billing/request-based-billing-legacy/copilot-requests",
+    "file": "pages/github-copilot-legacy-requests.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "4c44836b785c06ba94b38faf0732eb0fa7cdf8a53bcf4b75613e84afadb780c2",
+    "bytes": 12246
+  },
+  {
+    "id": "cursor-pricing",
+    "url": "https://cursor.com/docs/models-and-pricing.md",
+    "file": "pages/cursor-pricing.md",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "8a51200c3c898315a9661b2199c8d24fa44fcd639d9591c7776e52df77be0aec",
+    "bytes": 14748
+  },
+  {
+    "id": "litellm-map",
+    "url": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    "file": "crosscheck/litellm-model-prices.json",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "73f39d19abc926d62658a3c1554807801b607fcedb003c02595a3c75f46aaa5e",
+    "bytes": 5258659
+  },
+  {
+    "id": "openrouter-listing",
+    "url": "https://openrouter.ai/api/v1/models",
+    "file": "crosscheck/openrouter-models.json",
+    "retrievedAt": "2026-12-02T07:12:17Z",
+    "sha256": "9bf18b3d20f7385102bb48d57693e16b1864f649cc979c57c268b7089defd847",
+    "bytes": 910323
+  }
+]

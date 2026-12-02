@@ -385,6 +385,22 @@ function rateOn(sheetRows, { model, tier = 'standard', tokenClass, date, inputTo
   return holding[0];
 }
 
+// Costroid takes the first unit_price row that holds on the request's day. A row that starts on or before
+// its sheet's date holds from any day, since a pinned release prices every request; a later start holds from itself.
+const costroidRate = (sheet, { model, tokenClass, day, inputTokens = 1000, tier = 'standard' }) =>
+  sheet.rows.find(
+    (row) =>
+      row.RowType === 'unit_price' &&
+      row.ModelId === model &&
+      row.TokenClass === tokenClass &&
+      row.ServiceTier === tier &&
+      row.RegionId === 'global' &&
+      (row.EffectiveStart <= sheet.SheetDate || day >= row.EffectiveStart) &&
+      (row.EffectiveEnd === null || day < row.EffectiveEnd) &&
+      (row.ContextTierMinInputTokens === null || inputTokens > row.ContextTierMinInputTokens) &&
+      (row.ContextTierMaxInputTokens === null || inputTokens <= row.ContextTierMaxInputTokens),
+  );
+
 describe('parsers on hand-written pages', () => {
   test('throws on an unknown heading before a priced table', () => {
     const renamed = openaiPage({
@@ -1121,6 +1137,216 @@ describe('parsers on hand-written pages', () => {
     assert.equal(fresh.ended.length, 6);
   });
 
+  describe('a dated price read again on a later day', () => {
+    const SOL_OUTPUT = 'openai:gpt-5.6-sol:global:standard:to-272000:output';
+    const ROUTED_OUTPUT = 'google:gemini-2.5-pro:global:standard:all:output';
+    const ROUTED_INPUT = 'google:gemini-2.5-pro:global:standard:all:input_uncached';
+    const ASTRA_INPUT = 'openai:gpt-6-astra:global:standard:to-272000:input_uncached';
+    const CHANGED_NOTE = 'The page read 2026-12-02 states another price. The page gives no day for the change.';
+    const listPage = (output = '$30.00') =>
+      openaiPage({ solPromotion: null }).replace(
+        '| gpt-5.6-sol | $4.00 | $8.00 | $20.00 |',
+        `| gpt-5.6-sol | $5.00 | $8.00 | ${output} |`,
+      );
+    const readOn = (day, texts, sha256 = '0'.repeat(64)) =>
+      Object.fromEntries(
+        Object.entries(texts).map(([id, text]) => [
+          id,
+          { ...handWritten(text), retrievedAt: `${day}T12:00:00Z`, sha256 },
+        ]),
+      );
+    const openaiOn = (day, text, sha256) =>
+      readOn(
+        day,
+        {
+          'openai-pricing': text,
+          'openai-reasoning': 'Reasoning tokens are billed as [output tokens](/docs/pricing).',
+        },
+        sha256,
+      );
+    const googleOn = (day, text) => readOn(day, { 'google-pricing': text });
+    const buildOn = (pages, day, previous) => buildEachSheet(pages, { previous, sheetDate: day }).sheets;
+    // The promotion read on 2026-11-21, then the list price that follows it read on 2026-12-01.
+    const solListed = () => {
+      const promotion = buildOn(openaiOn('2026-11-21', openaiPage()), '2026-11-21', []);
+      return buildOn(openaiOn('2026-12-01', listPage()), '2026-12-01', promotion);
+    };
+    // Gemini 2.5 Pro read before its reroute on 2026-11-21, then on the reroute date.
+    const routed = (page = reroutePage()) => {
+      const before = buildOn(googleOn('2026-11-21', page), '2026-11-21', []);
+      return buildOn(googleOn('2026-12-01', page), '2026-12-01', before);
+    };
+    const rowsDiffering = (before, after) => {
+      const { added, removed, changed, leftThePage } = releaseDiff(before, after);
+      return [...added, ...removed, ...changed, ...leftThePage];
+    };
+    const unitPricesOf = (sheets, model) =>
+      sheets[0].rows.filter(({ RowType, ModelId }) => RowType === 'unit_price' && ModelId === model);
+
+    test('a build one day after a dated price, from the same pages, changes no row', () => {
+      const listed = solListed();
+      const nextDay = buildOn(openaiOn('2026-12-02', listPage()), '2026-12-02', listed);
+      assert.deepEqual(rowsDiffering(listed, nextDay), []);
+      const list = handRow(nextDay[0].rows, `${SOL_OUTPUT}:from-2026-12-01`);
+      assert.deepEqual([list.ListUnitPrice, list.EffectiveStart, list.EffectiveEnd], ['30.00', '2026-12-01', null]);
+      assert.equal(list.RetrievalDate, '2026-12-02');
+      assert.ok(!nextDay[0].rows.some(({ SkuPriceId }) => SkuPriceId.endsWith(':from-2026-12-02')));
+
+      const onRoute = routed();
+      const afterRoute = buildOn(googleOn('2026-12-02', reroutePage()), '2026-12-02', onRoute);
+      assert.deepEqual(rowsDiffering(onRoute, afterRoute), []);
+      const step = handRow(afterRoute[0].rows, `${ROUTED_OUTPUT}:from-2026-12-01`);
+      assert.deepEqual(
+        [step.ListUnitPrice, step.EffectiveStart, step.EffectiveEnd],
+        ['3.75', '2026-12-01', '2027-01-01'],
+      );
+      assert.equal(handRow(afterRoute[0].rows, ROUTED_OUTPUT), undefined);
+    });
+
+    test('a build thirty days after a dated price, from the same pages, changes no row', () => {
+      const listed = solListed();
+      const later = buildOn(openaiOn('2026-12-31', listPage()), '2026-12-31', listed);
+      assert.deepEqual(rowsDiffering(listed, later), []);
+      assert.equal(handRow(later[0].rows, `${SOL_OUTPUT}:from-2026-12-01`).EffectiveStart, '2026-12-01');
+
+      const onRoute = routed();
+      const afterRoute = buildOn(googleOn('2026-12-31', reroutePage()), '2026-12-31', onRoute);
+      assert.deepEqual(rowsDiffering(onRoute, afterRoute), []);
+    });
+
+    test('a changed price ends the dated price on the sheet date and starts one dated that day', () => {
+      const listed = solListed();
+      const changed = buildOn(openaiOn('2026-12-02', listPage('$36.00')), '2026-12-02', listed);
+      const rows = changed[0].rows;
+      const ending = handRow(rows, `${SOL_OUTPUT}:from-2026-12-01`);
+      assert.deepEqual(
+        [ending.ListUnitPrice, ending.EffectiveStart, ending.EffectiveEnd, ending.Note],
+        ['30.00', '2026-12-01', '2026-12-02', CHANGED_NOTE],
+      );
+      const next = handRow(rows, `${SOL_OUTPUT}:from-2026-12-02`);
+      assert.deepEqual([next.ListUnitPrice, next.EffectiveStart, next.EffectiveEnd], ['36.00', '2026-12-02', null]);
+      assert.ok(rows.indexOf(ending) < rows.indexOf(next));
+      const input = handRow(rows, 'openai:gpt-5.6-sol:global:standard:to-272000:input_uncached:from-2026-12-01');
+      assert.deepEqual([input.ListUnitPrice, input.EffectiveEnd], ['5.00', null]);
+      assert.deepEqual(overlapProblems(changed[0]), []);
+
+      const onRoute = routed();
+      const raised = reroutePage().replace('$0.75 through December 31, 2026.', '$0.80 through December 31, 2026.');
+      const afterRaise = buildOn(googleOn('2026-12-02', raised), '2026-12-02', onRoute)[0].rows;
+      const routedEnding = handRow(afterRaise, `${ROUTED_INPUT}:from-2026-12-01`);
+      assert.deepEqual([routedEnding.ListUnitPrice, routedEnding.EffectiveEnd], ['0.75', '2026-12-02']);
+      const routedNext = handRow(afterRaise, `${ROUTED_INPUT}:from-2026-12-02`);
+      assert.deepEqual(
+        [routedNext.ListUnitPrice, routedNext.EffectiveStart, routedNext.EffectiveEnd],
+        ['0.80', '2026-12-02', '2027-01-01'],
+      );
+      assert.equal(handRow(afterRaise, ROUTED_INPUT), undefined);
+      assert.deepEqual(overlapProblems({ rows: afterRaise }), []);
+    });
+
+    // GPT-6 Astra's short-context input, undated on the page, read at 10.00 on 2026-12-01 and at 12.00 on 2026-12-02.
+    const ASTRA_LATER_SHA = '1'.repeat(64);
+    const astraChanged = () => {
+      const listed = solListed();
+      const raised = listPage().replace('| gpt-6-astra | $10.00 |', '| gpt-6-astra | $12.00 |');
+      return { listed, changed: buildOn(openaiOn('2026-12-02', raised, ASTRA_LATER_SHA), '2026-12-02', listed) };
+    };
+
+    test('a changed undated price ends the open row on the sheet date and starts one dated that day', () => {
+      const { listed, changed } = astraChanged();
+      assert.deepEqual(
+        [handRow(listed[0].rows, ASTRA_INPUT).ListUnitPrice, handRow(listed[0].rows, ASTRA_INPUT).EffectiveEnd],
+        ['10.00', null],
+      );
+      const rows = changed[0].rows;
+      const ending = handRow(rows, ASTRA_INPUT);
+      assert.deepEqual(
+        [ending.ListUnitPrice, ending.EffectiveStart, ending.EffectiveEnd, ending.Note],
+        ['10.00', '2026-12-01', '2026-12-02', CHANGED_NOTE],
+      );
+      const next = handRow(rows, `${ASTRA_INPUT}:from-2026-12-02`);
+      assert.deepEqual([next.ListUnitPrice, next.EffectiveStart, next.EffectiveEnd], ['12.00', '2026-12-02', null]);
+      assert.ok(rows.indexOf(ending) < rows.indexOf(next));
+      assert.equal(rows.filter(({ SkuPriceId }) => SkuPriceId.startsWith(ASTRA_INPUT)).length, 2);
+      const output = handRow(rows, 'openai:gpt-6-astra:global:standard:to-272000:output');
+      assert.deepEqual([output.ListUnitPrice, output.EffectiveEnd], ['50.00', null]);
+      assert.deepEqual(overlapProblems(changed[0]), []);
+    });
+
+    test("a price ended by a change keeps the earlier sheet's source fields", () => {
+      const { listed, changed } = astraChanged();
+      const { EffectiveEnd, Note, ...ending } = handRow(changed[0].rows, ASTRA_INPUT);
+      const { EffectiveEnd: open, ...earlier } = handRow(listed[0].rows, ASTRA_INPUT);
+      assert.deepEqual([EffectiveEnd, open, Note], ['2026-12-02', null, CHANGED_NOTE]);
+      assert.deepEqual(ending, earlier);
+      assert.deepEqual([ending.RetrievalDate, ending.SourceSha256], ['2026-12-01', '0'.repeat(64)]);
+      const next = handRow(changed[0].rows, `${ASTRA_INPUT}:from-2026-12-02`);
+      assert.deepEqual([next.RetrievalDate, next.SourceSha256], ['2026-12-02', ASTRA_LATER_SHA]);
+    });
+
+    test('a request of the day before the sheet date finds the old price and one of the sheet date the new', () => {
+      const { changed } = astraChanged();
+      const strict = (date) =>
+        rateOn(changed[0].rows, { model: 'gpt-6-astra', tokenClass: 'input_uncached', date }).ListUnitPrice;
+      const costroid = (day) =>
+        costroidRate(changed[0], { model: 'gpt-6-astra', tokenClass: 'input_uncached', day }).ListUnitPrice;
+      for (const read of [strict, costroid]) {
+        assert.equal(read('2026-12-01'), '10.00');
+        assert.equal(read('2026-12-02'), '12.00');
+        assert.equal(read('2027-06-01'), '12.00');
+      }
+      assert.equal(costroid('2026-11-25'), '10.00');
+    });
+
+    test('a dated price whose model left the page is kept as the earlier sheet read it', () => {
+      const listed = solListed();
+      const gone = listPage().replace(/^\| gpt-5\.6-sol \|.*\n/m, '');
+      const nextDay = buildOn(openaiOn('2026-12-02', gone), '2026-12-02', listed);
+      const kept = unitPricesOf(nextDay, 'gpt-5.6-sol');
+      assert.equal(kept.length, 12);
+      assert.deepEqual(kept, unitPricesOf(listed, 'gpt-5.6-sol'));
+      assert.equal(handRow(kept, `${SOL_OUTPUT}:from-2026-12-01`).RetrievalDate, '2026-12-01');
+
+      const onRoute = routed();
+      const withoutPro = reroutePage().split('## Gemini 2.5 Pro')[0];
+      const afterRoute = buildOn(googleOn('2026-12-02', withoutPro), '2026-12-02', onRoute);
+      assert.deepEqual(unitPricesOf(afterRoute, 'gemini-2.5-pro'), unitPricesOf(onRoute, 'gemini-2.5-pro'));
+      assert.equal(handRow(afterRoute[0].rows, `${ROUTED_OUTPUT}:from-2026-12-01`).ListUnitPrice, '3.75');
+    });
+
+    test('a model the page no longer lists keeps its place in the reasoning row the earlier sheet read', () => {
+      const THINKING = 'Output price (including thinking tokens)';
+      const flash = (version, outputLabel = THINKING) =>
+        [
+          `## Gemini ${version} Flash  {% id="gemini-${version}-flash" %}`,
+          '',
+          `*[\`gemini-${version}-flash\`](/docs/models/gemini-${version}-flash)*`,
+          '',
+          '{% tabs %}',
+          ...tab('Standard', ['  * $0.50'], ['  * $3.00']).map((line) => line.replace(THINKING, outputLabel)),
+          '{% /tabs %}',
+          '',
+          '',
+        ].join('\n');
+      const [head] = reroutePage().split('## Gemini 2.5 Pro');
+      const earlier = `${reroutePage()}${flash('3.6')}${flash('3.5')}`;
+      const onRoute = routed(earlier);
+      const reasoning = (sheets) => handRow(sheets[0].rows, 'google:reasoning:thinking-tokens').AppliesToModels;
+      assert.deepEqual(reasoning(onRoute), [
+        'gemini-3.8-flash',
+        'gemini-2.5-pro',
+        'gemini-3.6-flash',
+        'gemini-3.5-flash',
+      ]);
+      const later = `${head}${flash('3.6')}${flash('3.5', 'Output price')}`;
+      const afterRoute = buildOn(googleOn('2026-12-02', later), '2026-12-02', onRoute);
+      assert.deepEqual(reasoning(afterRoute), ['gemini-3.8-flash', 'gemini-2.5-pro', 'gemini-3.6-flash']);
+      assert.ok(unitPricesOf(afterRoute, 'gemini-2.5-pro').length > 0);
+      const unchanged = buildOn(googleOn('2026-12-02', earlier), '2026-12-02', onRoute);
+      assert.deepEqual(reasoning(unchanged), reasoning(onRoute));
+    });
+  });
+
   test('a page no parser reads leaves the other sheets to build', () => {
     const pages = {
       'openai-pricing': handWritten(openaiPage()),
@@ -1378,21 +1604,6 @@ describe('the ending check', () => {
 });
 
 describe('release 0.4.4 read as Costroid reads it', () => {
-  // Costroid takes the first unit_price row that holds on the request's day. A row that starts on or before
-  // its sheet's date holds from any day, since a pinned release prices every request; a later start holds from itself.
-  const costroidRate = (sheet, { model, tokenClass, day, inputTokens = 1000, tier = 'standard' }) =>
-    sheet.rows.find(
-      (row) =>
-        row.RowType === 'unit_price' &&
-        row.ModelId === model &&
-        row.TokenClass === tokenClass &&
-        row.ServiceTier === tier &&
-        row.RegionId === 'global' &&
-        (row.EffectiveStart <= sheet.SheetDate || day >= row.EffectiveStart) &&
-        (row.EffectiveEnd === null || day < row.EffectiveEnd) &&
-        (row.ContextTierMinInputTokens === null || inputTokens > row.ContextTierMinInputTokens) &&
-        (row.ContextTierMaxInputTokens === null || inputTokens <= row.ContextTierMaxInputTokens),
-    );
   const openai = readRelease('0.4.4').find(({ Provider }) => Provider === 'openai');
 
   test('prices Claude Opus 4.8 fast mode on 2026-11-30 and not on 2026-12-01', () => {
@@ -1419,6 +1630,23 @@ describe('release 0.4.4 read as Costroid reads it', () => {
       costroidRate(openai, { model: 'gpt-5.6-sol', tokenClass: 'output', day, tier: 'fast', inputTokens: 300000 });
     assert.equal(fast('2026-11-30').ListUnitPrice, '60.00');
     assert.equal(fast('2026-12-01').ListUnitPrice, '90.00');
+  });
+});
+
+describe('release 0.4.5 read as Costroid reads it', () => {
+  test('prices Gemini 4 Argon Contributor at 1.00 on 2026-12-01 and at 2.00 on 2026-12-02', () => {
+    const google = readRelease('0.4.5').find(({ Provider }) => Provider === 'google');
+    const on = (day, tokenClass) =>
+      costroidRate(google, { model: 'gemini-4-argon', tokenClass, day, tier: 'contributor' }).ListUnitPrice;
+    assert.deepEqual(
+      ['input_uncached', 'output', 'cache_read'].map((tokenClass) => on('2026-12-01', tokenClass)),
+      ['1.00', '5.00', '0.05'],
+    );
+    assert.deepEqual(
+      ['input_uncached', 'output', 'cache_read'].map((tokenClass) => on('2026-12-02', tokenClass)),
+      ['2.00', '10.00', '0.10'],
+    );
+    assert.equal(on('2026-11-25', 'input_uncached'), '1.00');
   });
 });
 
@@ -1722,6 +1950,45 @@ describe('Google sheet, read against the page by hand', needsPages, () => {
     }
   });
 
+  test('carries Gemini 4 Argon in its contributor tier at the price the page prints on 2026-12-02', () => {
+    const read = (scope) =>
+      ['input_uncached', 'output', 'cache_read'].map((tokenClass) =>
+        priceOf('google', 'gemini-4-argon', tokenClass, { ServiceTier: 'contributor', ...scope }),
+      );
+    const before = read({ EffectiveEnd: '2026-12-02' });
+    assert.deepEqual(
+      before.map(({ ListUnitPrice, EffectiveStart, RetrievalDate }) => [ListUnitPrice, EffectiveStart, RetrievalDate]),
+      [
+        ['1.00', '2026-12-01', '2026-12-01'],
+        ['5.00', '2026-12-01', '2026-12-01'],
+        ['0.05', '2026-12-01', '2026-12-01'],
+      ],
+    );
+    const after = read({ EffectiveStart: '2026-12-02', EffectiveEnd: null });
+    assert.deepEqual(
+      after.map(({ ListUnitPrice }) => ListUnitPrice),
+      ['2.00', '10.00', '0.10'],
+    );
+    assert.ok(after.every(({ SkuPriceId }) => SkuPriceId.endsWith(':from-2026-12-02')));
+  });
+
+  test('keeps the Gemini 4 rows dated from December 1, 2026 where the page now prints the price undated', () => {
+    for (const model of ['gemini-4-carbon', 'gemini-4-argon']) {
+      for (const tier of ['standard', 'batch', 'flex', 'priority']) {
+        for (const tokenClass of ['input_uncached', 'output', 'cache_read']) {
+          const row = rowById(`google:${model}:global:${tier}:all:${tokenClass}:from-2026-12-01`);
+          assert.deepEqual([row.EffectiveStart, row.EffectiveEnd], ['2026-12-01', null], row.SkuPriceId);
+        }
+      }
+    }
+    // Only the prices the page changed start on 2026-12-02: Gemini 4 Argon's Contributor tier.
+    const redated = sheets
+      .flatMap(({ rows }) => rows)
+      .filter(({ SkuPriceId }) => SkuPriceId.endsWith(':from-2026-12-02'))
+      .map(({ ModelId, ServiceTier }) => `${ModelId} ${ServiceTier}`);
+    assert.deepEqual([...new Set(redated)], ['gemini-4-argon contributor']);
+  });
+
   test('carries a dual-id model under both ids', () => {
     assert.equal(
       price('google', 'gemini-3.1-pro-preview', 'input_uncached', { ContextTierMaxInputTokens: 200000 }),
@@ -1792,6 +2059,17 @@ describe('Copilot sheet, read against the page by hand', needsPages, () => {
   test('reads fast mode out of the model name', () => {
     assert.equal(price('github-copilot', 'claude-opus-4.8', 'input_uncached', { ServiceTier: 'fast' }), '10.00');
     assert.equal(price('github-copilot', 'claude-opus-4.8', 'input_uncached'), '5.00');
+  });
+
+  test('ends Claude Opus 4.8 fast mode on 2026-12-02, when the page no longer lists it', () => {
+    for (const tokenClass of ['input_uncached', 'cache_read', 'cache_write_unspecified', 'output']) {
+      const fast = priceOf('github-copilot', 'claude-opus-4.8', tokenClass, { ServiceTier: 'fast' });
+      assert.deepEqual(
+        [fast.EffectiveEnd, fast.RetrievalDate, fast.Note],
+        ['2026-12-02', '2026-12-01', 'The page read 2026-12-02 no longer lists fast mode for this model.'],
+      );
+    }
+    assert.equal(priceOf('github-copilot', 'claude-opus-4.8', 'output').EffectiveEnd, null);
   });
 
   test('carries the legacy request rate and multipliers', () => {
@@ -1925,12 +2203,23 @@ describe('the scrape job', needsPages, () => {
 
   test('a changed page shows in the diff with both figures', () => {
     const moved = changed('anthropic-pricing', /(\| Claude Opus 5\.5 +\| )\$4 \/ MTok/, '$1$5 / MTok');
-    const diff = diffSheets(sheets, buildSheets(moved).sheets);
-    const row = diff.changed.find(({ id }) => id === 'anthropic:claude-opus-5-5:global:standard:all:input_uncached');
-    assert.deepEqual(row.fields, [{ field: 'ListUnitPrice', before: '4', after: '5' }]);
+    const built = buildSheets(moved).sheets;
+    const diff = diffSheets(sheets, built);
+    const id = 'anthropic:claude-opus-5-5:global:standard:all:input_uncached';
+    const day = sheets[0].SheetDate;
+    const ending = diff.changed.find((entry) => entry.id === id);
+    assert.deepEqual(
+      ending.fields.find(({ field }) => field === 'EffectiveEnd'),
+      { field: 'EffectiveEnd', before: null, after: day },
+    );
+    assert.ok(!ending.fields.some(({ field }) => field === 'ListUnitPrice'));
+    const rows = built.flatMap((sheet) => sheet.rows);
+    assert.equal(handRow(rows, id).ListUnitPrice, '4');
+    const follower = diff.added.find(({ row }) => row.SkuPriceId === `${id}:from-${day}`);
+    assert.equal(follower.row.ListUnitPrice, '5');
     assert.match(
       renderDiff(diff, { version: '0.2.1', previous: CATALOG_VERSION }),
-      /claude-opus-5-5.*ListUnitPrice \| "4" \| "5"/,
+      new RegExp(`- \`${id}:from-${day}\``),
     );
   });
 

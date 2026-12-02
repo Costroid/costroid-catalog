@@ -95,11 +95,29 @@ function keptFrom(previous, onPage) {
   );
 }
 
+// A model the page no longer lists keeps its whole entry as the earlier sheet read it, so a row that names the
+// models it applies to keeps each kept model the earlier sheet's row named, in the place that row gave it. A model
+// the page still prices takes its place in the row from the page. An empty list applies to every model.
+function namingKeptModels(row, previous, keptModels) {
+  const models = row.AppliesToModels;
+  if (!Array.isArray(models) || models.length === 0) return row;
+  const before = previous?.rows.find(({ SkuPriceId }) => SkuPriceId === row.SkuPriceId)?.AppliesToModels ?? [];
+  const named = [...models];
+  before.forEach((model, at) => {
+    if (!keptModels.has(model) || named.includes(model)) return;
+    const next = before.slice(at + 1).find((later) => named.includes(later));
+    named.splice(next === undefined ? named.length : named.indexOf(next), 0, model);
+  });
+  return named.length === models.length ? row : { ...row, AppliesToModels: named };
+}
+
 const FALLBACK_BASIS =
   'Highest price a lookup can reach for the token class: every unit price row of the sheet, in every model, tier, region, context tier and section, models the page no longer lists included, and every fast-tier input price times the prompt cache multiplier for a class that tier does not list.';
 
 const isTokenPrice = (row) => row.RowType === 'unit_price' && row.PricingUnit === TOKENS;
 const rangeOf = (row) => [row.ContextTierMinInputTokens, row.ContextTierMaxInputTokens].join(' ');
+const undated = (row) => row.SkuPriceId.replace(/:from-\d{4}-\d{2}-\d{2}$/, '');
+const sameRate = (a, b) => rateOf(a) === rateOf(b) && rangeOf(a) === rangeOf(b);
 const sharesDays = (a, b) =>
   (a.EffectiveEnd === null || b.EffectiveStart < a.EffectiveEnd) &&
   (b.EffectiveEnd === null || a.EffectiveStart < b.EffectiveEnd);
@@ -187,9 +205,31 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
   const carried = earlierRows.filter((row) => row.RowType === 'unit_price' && ended(row));
   const carriedIds = new Set(carried.map(({ SkuPriceId }) => SkuPriceId));
   const earlierIds = new Set(earlierRows.map(({ SkuPriceId }) => SkuPriceId));
-  const stated = [...onPage, ...keptFrom(earlier, onPage)];
-  // A price that starts on the sheet date takes the dated SkuPriceId when it follows a carried price, or when the
-  // earlier sheet already named it so, so a published id never names two prices.
+  const kept = keptFrom(earlier, onPage);
+  const keptModels = new Set(kept.map(({ ModelId }) => ModelId));
+  const stated = [...onPage.map((row) => namingKeptModels(row, earlier, keptModels)), ...kept];
+  // The price of the earlier sheet that holds on the sheet date for the same rate as a price the page states with
+  // no start of its own, having started on an earlier day.
+  const holdingFor = (row) =>
+    row.RowType === 'unit_price' && row.EffectiveStart === sheetDate
+      ? earlierRows.find(
+          (prior) =>
+            prior.RowType === 'unit_price' &&
+            !ended(prior) &&
+            prior.EffectiveStart < sheetDate &&
+            undated(prior) === undated(row) &&
+            sameRate(prior, row),
+        )
+      : undefined;
+  const samePrice = (a, b) => compareDecimals(a.ListUnitPrice, b.ListUnitPrice) === 0;
+  // At the same price, a dated price continues: the row keeps its SkuPriceId and its start, so a later reading never
+  // ends a price and starts it again.
+  const isDated = (row) => row.SkuPriceId === `${undated(row)}:from-${row.EffectiveStart}`;
+  // At a different price, the earlier row ends on the sheet date and is carried as the earlier sheet read it, and the
+  // page's price starts on the sheet date under the dated SkuPriceId, so a published id never names two prices.
+  const replacedIds = new Set();
+  // A price that starts on the sheet date also takes the dated SkuPriceId when it follows a carried price, or when
+  // the earlier sheet already named it so.
   const dated = (row) => `${row.SkuPriceId}:from-${sheetDate}`;
   const following = (row) =>
     row.RowType === 'unit_price' &&
@@ -197,7 +237,15 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
     (carriedIds.has(row.SkuPriceId) || earlierIds.has(dated(row)));
   const current = stated
     .filter((row) => !ended(row))
-    .map((row) => (following(row) ? { ...row, SkuPriceId: dated(row) } : row));
+    .map((row) => {
+      const prior = holdingFor(row);
+      if (prior && samePrice(prior, row)) {
+        if (isDated(prior)) return { ...row, SkuPriceId: prior.SkuPriceId, EffectiveStart: prior.EffectiveStart };
+        return following(row) ? { ...row, SkuPriceId: dated(row) } : row;
+      }
+      if (prior) replacedIds.add(prior.SkuPriceId);
+      return prior || following(row) ? { ...row, SkuPriceId: dated(row) } : row;
+    });
   // A price of the earlier sheet that the page no longer lists, for a model the page still prices, ends on the
   // sheet date: the page states the model's prices and this one is not among them. It is carried as the earlier
   // sheet read it, with that end, so a request made before the sheet date still finds it.
@@ -216,7 +264,10 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
         : row.ServiceTier === 'fast'
           ? 'fast mode'
           : `the ${row.ServiceTier} tier`;
-      const Note = `The page read ${sheetDate} no longer lists ${what} for this model.`;
+      // The end is the day the page was read with another price, not a day the provider stated.
+      const Note = replacedIds.has(row.SkuPriceId)
+        ? `The page read ${sheetDate} states another price. The page gives no day for the change.`
+        : `The page read ${sheetDate} no longer lists ${what} for this model.`;
       return { ...row, EffectiveEnd: sheetDate, Note, SourceUrl, RetrievalDate, SourceSha256 };
     });
   const rows = [...carried, ...closed, ...current];
