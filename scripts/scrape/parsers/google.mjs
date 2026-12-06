@@ -62,22 +62,73 @@ const idsOf = (body) => {
 const DEPRECATED = /\{% callout type="caution" %\}(?:(?!\{% \/callout %\})[\s\S])*\bdeprecated\b/;
 
 const CAUTION = /\{% callout type="caution" %\}((?:(?!\{% \/callout %\})[\s\S])*)\{% \/callout %\}/g;
-const ROUTE = new RegExp(
-  `Effective ${DATE}, all API requests to \`([a-z0-9.-]+)\` will automatically route to [^\`]*\`([a-z0-9.-]+)\`[^\`]*? and be billed at \\[[^\\]]*\\]\\(/docs/pricing#([a-z0-9.-]+)\\)\\.`,
+const ID = '([a-z0-9.-]+)';
+const LINK = '\\[[^\\]]*\\]\\([^)]*\\)';
+const BILLED_AT = `\\[[^\\]]*\\]\\(/docs/pricing#${ID}\\)\\.`;
+// Two wordings. The first dates the route itself. The second dates the end of AI Studio selection, and the
+// section's own text dates the route.
+const ROUTE_DATED = new RegExp(
+  `Effective ${DATE}, all API requests to \`${ID}\` will automatically route to [^\`]*\`${ID}\`[^\`]*? and be billed at ${BILLED_AT}`,
+);
+const ROUTE_AFTER_STUDIO = new RegExp(
+  `Effective ${DATE}, it will no longer be available to select in Google AI Studio\\. API requests to \`${ID}\` will automatically route to \\[[^\\]]*\`${ID}\`[^\\]]*\\]\\([^)]*\\) at ${BILLED_AT}`,
+);
+const ROUTE_STARTS = new RegExp(
+  `Starting ${DATE}, requests automatically route to \\[[^\\]]*\\]\\(/docs/pricing#${ID}\\)\\.`,
+);
+const DEPRECATION = new RegExp(
+  `^[^\`]*\\(\`${ID}\`\\) is \\[deprecated\\]\\([^)]*\\)(?: and is no longer available to select in Google AI Studio)?\\.`,
+);
+const SUGGESTION = new RegExp(`For [^.]*, consider ${LINK}\\.`);
+const NOT_TRANSFERRED = new RegExp(
+  `\\[([A-Z][a-z]+) Tier\\]\\([^)]*\\) eligibility is managed separately and does not transfer automatically through the redirect\\.`,
 );
 
-// A caution callout can say that requests to a model id route to another model and bill at its rates from a date.
+function readRoute(words, body, ModelName) {
+  const dated = ROUTE_DATED.exec(words);
+  if (dated) {
+    const [sentence, date, from, to, billedAs] = dated;
+    return { sentence, date, from, to, billedAs };
+  }
+  const afterStudio = ROUTE_AFTER_STUDIO.exec(words);
+  if (!afterStudio) return null;
+  const [sentence, studioDate, from, to, billedAs] = afterStudio;
+  const starts = ROUTE_STARTS.exec(body.replace(/\s+/g, ' '));
+  if (!starts) throw new Error(`google: ${ModelName} states no day its requests route to ${to}`);
+  if (starts[1] !== studioDate || starts[2] !== to)
+    throw new Error(
+      `google: ${ModelName} routes to ${starts[2]} from ${starts[1]}, its notice to ${to} from ${studioDate}`,
+    );
+  return { sentence, date: studioDate, from, to, billedAs };
+}
+
+// A caution callout can say that requests to a model id route to another model and bill at its rates from a date,
+// and that a tier does not pass through the route. Every sentence of a callout that routes is read, or the build stops.
 function reroutesIn(body, ids, ModelName) {
   const routes = [];
   for (const [, callout] of body.matchAll(CAUTION)) {
-    const words = callout.replace(/\s+/g, ' ');
+    const words = callout.replace(/\s+/g, ' ').trim();
     if (!/\broute\b/.test(words)) continue;
-    const match = ROUTE.exec(words);
-    if (!match) throw new Error(`google: unread reroute under ${ModelName}: ${JSON.stringify(words.trim())}`);
-    const [sentence, date, from, to, billedAs] = match;
+    const route = readRoute(words, body, ModelName);
+    if (!route) throw new Error(`google: unread reroute under ${ModelName}: ${JSON.stringify(words)}`);
+    const { sentence, date, from, to, billedAs } = route;
     if (!ids.includes(from)) throw new Error(`google: ${ModelName} reroutes ${from}, which it does not list`);
     if (billedAs !== to) throw new Error(`google: ${from} routes to ${to} but bills at ${billedAs}`);
-    routes.push({ from, to, date: isoDate(date), Note: stripMarkup(sentence).replaceAll('`', '') });
+    const kept = NOT_TRANSFERRED.exec(words);
+    const tier = kept && TIERS[kept[1]];
+    if (kept && !tier) throw new Error(`google: ${ModelName} names an unknown tier ${kept[1]} in its reroute`);
+    const unread = [DEPRECATION, SUGGESTION, NOT_TRANSFERRED]
+      .reduce((rest, pattern) => rest.replace(pattern, ''), words.replace(sentence, ''))
+      .trim();
+    if (unread !== '')
+      throw new Error(`google: unread sentence in the reroute under ${ModelName}: ${JSON.stringify(unread)}`);
+    routes.push({
+      from,
+      to,
+      date: isoDate(date),
+      Note: stripMarkup(sentence).replaceAll('`', ''),
+      untransferred: new Map(kept ? [[tier, stripMarkup(kept[0])]] : []),
+    });
   }
   return routes;
 }
@@ -92,6 +143,13 @@ const PROVENANCE = new Set([
 ]);
 const fieldsOf = (row) => Object.fromEntries(Object.entries(row).filter(([field]) => !PROVENANCE.has(field)));
 const endsAfter = ({ EffectiveEnd }, date) => EffectiveEnd === null || EffectiveEnd > date;
+
+// A tier the route does not carry: the notice says it does not transfer, or the successor has no price in it.
+// Its rows end on the reroute date with nothing after them, so the sheet's fallback prices the tier from then.
+const unpricedNote = (route, tier) =>
+  [route.Note, route.untransferred.get(tier), `The page names no price for the ${tier} tier from ${route.date}.`]
+    .filter(Boolean)
+    .join(' ');
 
 // A rerouted model's rows end on the reroute date. From that date its id is priced at every row of the
 // successor that holds after it, tier by tier, each starting no earlier than the reroute.
@@ -110,12 +168,20 @@ function reroute(rows, routes, pricing, factory) {
       result.push(row);
       return;
     }
+    const successor = rows.filter(
+      (candidate) =>
+        candidate.ModelId === route.to &&
+        endsAfter(candidate, route.date) &&
+        !route.untransferred.has(candidate.ServiceTier),
+    );
     if (row.EffectiveStart < route.date) {
       const EffectiveEnd = endsAfter(row, route.date) ? route.date : row.EffectiveEnd;
-      result.push(factory.price(pricing, { ...fieldsOf(row), EffectiveEnd, Note: route.Note }));
+      const followed =
+        EffectiveEnd !== route.date || successor.some(({ ServiceTier }) => ServiceTier === row.ServiceTier);
+      const Note = followed ? route.Note : unpricedNote(route, row.ServiceTier);
+      result.push(factory.price(pricing, { ...fieldsOf(row), EffectiveEnd, Note }));
     }
     if (lastRow.get(row.ModelId) !== at) return;
-    const successor = rows.filter((candidate) => candidate.ModelId === route.to && endsAfter(candidate, route.date));
     for (const rate of successor) {
       result.push(
         factory.price(pricing, {

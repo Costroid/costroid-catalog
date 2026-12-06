@@ -348,6 +348,13 @@ export function parse(pages, factory) {
   requireMatch(reasoning.text, /billed as \[output\s+tokens\]/, 'reasoning billing');
   rows.push(factory.reasoning(reasoning, { key: 'reasoning-tokens' }));
 
+  // An uplift for requests the account team admits to Private Inference. Schema 0.1 has no modifier kind for it.
+  const privateInference =
+    /Requests processed with Private Inference incur an? (\d+)% uplift on the model.s standard token rates\./.exec(
+      page,
+    );
+  if (!privateInference && /Private Inference/.test(page)) throw new Error('openai: unread Private Inference terms');
+
   return {
     rows,
     omissions: [
@@ -372,6 +379,14 @@ export function parse(pages, factory) {
         item: 'Data-residency token prices and the list of models the uplift covers',
         reason: 'Published as a percentage with a release-date rule. The page names no release dates.',
       },
+      ...(privateInference
+        ? [
+            {
+              item: `Private Inference uplift of ${privateInference[1]}% on standard token rates`,
+              reason: 'Access is through the OpenAI account team. Not modelled in schema 0.1.',
+            },
+          ]
+        : []),
       {
         item: 'Amazon Bedrock and Microsoft Azure prices',
         reason: 'The page points to the cloud providers. Not read for this release.',

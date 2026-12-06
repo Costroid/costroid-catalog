@@ -190,7 +190,9 @@ function checkRelease(version, directory) {
 // The first line of the log says what moved: a page no parser reads, a row, or both.
 function diffNewest(directory) {
   const release = readRelease(CATALOG_VERSION);
-  const pages = loadPages(readSources(directory), directory);
+  // A reading is compared as read: the first-read days a release states are not part of it.
+  const sources = readSources(directory).map(({ firstSeen, ...source }) => source);
+  const pages = loadPages(sources, directory);
   const { sheets, failures } = buildEachSheet(pages, { version: CATALOG_VERSION, previous: release });
   const read = new Set(sheets.map(({ Provider }) => Provider));
   const diff = releaseDiff(

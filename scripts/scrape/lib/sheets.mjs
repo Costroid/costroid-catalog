@@ -190,10 +190,31 @@ function previousOf(version) {
   return before ? readRelease(before) : [];
 }
 
+// A page's sources entry can state the first reading that recorded its bytes: a daily watch run, its day and the
+// digest it printed. That day must fall after the earlier sheet's date and on or before this sheet's.
+function firstReadDay(page, earlier, sheetDate) {
+  const { day, sha256 } = page.firstSeen;
+  if (sha256 !== page.sha256) throw new Error(`${page.url}: first read with digest ${sha256}, not ${page.sha256}`);
+  if (!earlier || day <= earlier.SheetDate || day > sheetDate)
+    throw new Error(
+      `${page.url}: first read ${day}, which is not after the earlier sheet date ${earlier?.SheetDate ?? '(none)'} and on or before ${sheetDate}`,
+    );
+  return day;
+}
+
 function buildSheet(parser, pages, { version, previous, sheetDate }) {
   const { sheet, serviceProviderName } = parser.META;
   const factory = makeRowFactory({ provider: sheet, serviceProviderName, sheetDate });
   const earlier = previous.find(({ Provider }) => Provider === sheet);
+  // A price a page changed with no day of its own changes on the first day a reading recorded the page's bytes, or
+  // on the sheet date where the sources state no earlier reading.
+  const readDays = new Map(
+    PAGES.filter(({ provider }) => provider === sheet)
+      .map(({ id }) => pages[id])
+      .filter((page) => page?.firstSeen)
+      .map((page) => [page.url, firstReadDay(page, earlier, sheetDate)]),
+  );
+  const changeDay = (url) => readDays.get(url) ?? sheetDate;
   const parsed = parser.parse(pages, factory, earlier);
   // The sheet's own fallback replaces any a parser states for its page alone.
   const onPage = parsed.rows.filter(({ RowType }) => RowType !== 'fallback');
@@ -225,12 +246,12 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
   // At the same price, a dated price continues: the row keeps its SkuPriceId and its start, so a later reading never
   // ends a price and starts it again.
   const isDated = (row) => row.SkuPriceId === `${undated(row)}:from-${row.EffectiveStart}`;
-  // At a different price, the earlier row ends on the sheet date and is carried as the earlier sheet read it, and the
-  // page's price starts on the sheet date under the dated SkuPriceId, so a published id never names two prices.
-  const replacedIds = new Set();
+  // At a different price, the earlier row ends on the day of the change and is carried as the earlier sheet read it,
+  // and the page's price starts that day under the dated SkuPriceId, so a published id never names two prices.
+  const replacedOn = new Map();
   // A price that starts on the sheet date also takes the dated SkuPriceId when it follows a carried price, or when
   // the earlier sheet already named it so.
-  const dated = (row) => `${row.SkuPriceId}:from-${sheetDate}`;
+  const dated = (row, day = sheetDate) => `${row.SkuPriceId}:from-${day}`;
   const following = (row) =>
     row.RowType === 'unit_price' &&
     row.EffectiveStart === sheetDate &&
@@ -239,12 +260,14 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
     .filter((row) => !ended(row))
     .map((row) => {
       const prior = holdingFor(row);
+      const day = changeDay(row.SourceUrl);
+      const changed = { ...row, SkuPriceId: dated(row, day), EffectiveStart: day };
       if (prior && samePrice(prior, row)) {
         if (isDated(prior)) return { ...row, SkuPriceId: prior.SkuPriceId, EffectiveStart: prior.EffectiveStart };
-        return following(row) ? { ...row, SkuPriceId: dated(row) } : row;
+        return following(row) ? changed : row;
       }
-      if (prior) replacedIds.add(prior.SkuPriceId);
-      return prior || following(row) ? { ...row, SkuPriceId: dated(row) } : row;
+      if (prior) replacedOn.set(prior.SkuPriceId, day);
+      return prior || following(row) ? changed : row;
     });
   // A price of the earlier sheet that the page no longer lists, for a model the page still prices, ends on the
   // sheet date: the page states the model's prices and this one is not among them. It is carried as the earlier
@@ -264,11 +287,12 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
         : row.ServiceTier === 'fast'
           ? 'fast mode'
           : `the ${row.ServiceTier} tier`;
-      // The end is the day the page was read with another price, not a day the provider stated.
-      const Note = replacedIds.has(row.SkuPriceId)
-        ? `The page read ${sheetDate} states another price. The page gives no day for the change.`
-        : `The page read ${sheetDate} no longer lists ${what} for this model.`;
-      return { ...row, EffectiveEnd: sheetDate, Note, SourceUrl, RetrievalDate, SourceSha256 };
+      // The end is the first day a reading found the page with another price, not a day the provider stated.
+      const day = replacedOn.get(row.SkuPriceId) ?? changeDay(SourceUrl);
+      const Note = replacedOn.has(row.SkuPriceId)
+        ? `The page read ${day} states another price. The page gives no day for the change.`
+        : `The page read ${day} no longer lists ${what} for this model.`;
+      return { ...row, EffectiveEnd: day, Note, SourceUrl, RetrievalDate, SourceSha256 };
     });
   const rows = [...carried, ...closed, ...current];
   return {
@@ -396,22 +420,43 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 // The days of warning the ending check gives before a price lapses.
 export const ENDING_WINDOW_DAYS = 14;
 
-function lapseLine({ provider, model, from, daysLeft }) {
-  const after = `The fallback prices the model from ${from} until a sheet carries a later price.`;
+function lapseLine({ provider, model, from, daysLeft, tiers }) {
+  const tierWord = tiers.length === 1 ? 'tier' : 'tiers';
+  const who = tiers.length === 0 ? `${provider} ${model}` : `${provider} ${model}, ${tiers.join(' and ')} ${tierWord}`;
+  const what = tiers.length === 0 ? 'the model' : tiers.length === 1 ? 'that tier' : 'those tiers';
+  const after = `The fallback prices ${what} from ${from} until a sheet carries a later price.`;
   if (daysLeft > 0)
-    return `${provider} ${model}: its price ends in ${plural(daysLeft, 'day')}, with no later price. Read the page again on ${from}. ${after}`;
+    return `${who}: its price ends in ${plural(daysLeft, 'day')}, with no later price. Read the page again on ${from}. ${after}`;
   const ago = daysLeft === 0 ? 'today' : `${plural(-daysLeft, 'day')} ago`;
-  return `${provider} ${model}: its price has ended, ${ago}, with no later price. Read the page again today. ${after}`;
+  return `${who}: its price has ended, ${ago}, with no later price. Read the page again today. ${after}`;
+}
+
+// The tiers that lose their price on a day while another price of the model holds on it, so a line names what
+// lapses. None when the model loses every price.
+function tiersLapsing(sheets, { provider, model, from }) {
+  const prices = sheets
+    .find(({ Provider }) => Provider === provider)
+    .rows.filter(({ RowType, ModelId }) => RowType === 'unit_price' && ModelId === model);
+  const holds = prices.some(
+    ({ EffectiveStart, EffectiveEnd }) => EffectiveStart <= from && (EffectiveEnd === null || EffectiveEnd > from),
+  );
+  if (!holds) return [];
+  const unfollowed = priceEndings(sheets).filter(
+    ({ provider: at, row, followers }) =>
+      at === provider && row.ModelId === model && row.EffectiveEnd === from && followers.length === 0,
+  );
+  return [...new Set(unfollowed.map(({ row }) => row.ServiceTier))];
 }
 
 // Each price that ends within `days` of the day `on` with no later price, one line per model and day, naming
-// the days left before the fallback prices the model. A price that has already ended has none left. A price that
-// had ended by its sheet's own date was known when the release was built, and its report names the model.
+// the days left before the fallback prices the model, or the tiers that lapse while the model keeps other prices.
+// A price that has already ended has none left. A price that had ended by its sheet's own date was known when the
+// release was built, and its report names the model.
 export function endingCheck(sheets, on, days = ENDING_WINDOW_DAYS) {
   const sheetDate = new Map(sheets.map(({ Provider, SheetDate }) => [Provider, SheetDate]));
   const lapsing = pricesEndingUnfollowed(sheets)
     .filter(({ provider, from }) => from > sheetDate.get(provider))
-    .map((ending) => ({ ...ending, daysLeft: daysFrom(on, ending.from) }))
+    .map((ending) => ({ ...ending, daysLeft: daysFrom(on, ending.from), tiers: tiersLapsing(sheets, ending) }))
     .filter(({ daysLeft }) => daysLeft <= days)
     .sort((a, b) => a.daysLeft - b.daysLeft || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
   return {

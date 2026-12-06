@@ -1,6 +1,6 @@
 name: watch
 
-# Two checks, once a day. Each job fails on its own.
+# Two checks, once a day. Each job fails on its own, and a third job makes a failure seen.
 #
 # pages: reads the provider pages and fails when they no longer build to the newest release. The first
 # line of the log says "page shape changed" when a parser cannot read its page, "prices changed" when
@@ -9,7 +9,13 @@ name: watch
 #
 # ending: reads the newest release alone and fails when one of its prices ends within 14 days with no
 # later price, so a model that will fall to the fallback is named before its day. Each line names the
-# model, the day and the days left.
+# model, the day and the days left. A lapse the page itself states keeps this check red until a release
+# dated on or after that day carries it.
+#
+# issue: runs only when a check failed. It opens one issue titled "The daily watch is failing", or updates
+# the one that is open, with the newest failed run, the day the failure began, and what each failed check
+# printed. It closes nothing: a person reads the run, fixes the cause and closes the issue. It is the only
+# job that may write issues.
 
 on:
   schedule:
@@ -23,6 +29,8 @@ jobs:
   pages:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      report: ${{ steps.compare.outputs.report }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,11 +44,19 @@ jobs:
           cp -R scripts/scrape "$RUNNER_TEMP/scrape"
           node "$RUNNER_TEMP/scrape/fetch.mjs"
       - name: Compare their rows with the newest release
-        run: node scripts/scrape/build.mjs --diff --pages "$RUNNER_TEMP/scrape/testdata"
+        id: compare
+        run: |
+          status=0
+          node scripts/scrape/build.mjs --diff --pages "$RUNNER_TEMP/scrape/testdata" > "$RUNNER_TEMP/compare.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/compare.txt"
+          echo "report=$(base64 -w0 "$RUNNER_TEMP/compare.txt")" >> "$GITHUB_OUTPUT"
+          exit "$status"
 
   ending:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      report: ${{ steps.ending.outputs.report }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,4 +65,35 @@ jobs:
         with:
           node-version: 24
       - name: Name every price of the newest release that ends within 14 days with no later price
-        run: node scripts/scrape/build.mjs --ending
+        id: ending
+        run: |
+          status=0
+          node scripts/scrape/build.mjs --ending > "$RUNNER_TEMP/ending.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/ending.txt"
+          echo "report=$(base64 -w0 "$RUNNER_TEMP/ending.txt")" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+  issue:
+    needs: [pages, ending]
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - name: Open or update the issue that says the watch is failing
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PAGES_RESULT: ${{ needs.pages.result }}
+          PAGES_REPORT: ${{ needs.pages.outputs.report }}
+          ENDING_RESULT: ${{ needs.ending.result }}
+          ENDING_REPORT: ${{ needs.ending.outputs.report }}
+        run: node scripts/watch-issue.mjs
