@@ -89,3 +89,18 @@ test('the release workflow runs on a tag push alone and pins every action by com
     assert.match(comment, /^ # v\d+\.\d+\.\d+$/, line);
   }
 });
+
+test('the release job that can sign runs no npm and no code of the repository', () => {
+  const workflow = readFileSync(join(import.meta.dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+  const jobs = workflow.slice(workflow.indexOf('\njobs:\n')).split(/\n(?= {2}[\w-]+:\n)/).slice(1);
+  const signing = jobs.filter((job) => /id-token: write/.test(job));
+  assert.equal(signing.length, 1, 'one job holds the signing identity');
+  assert.doesNotMatch(signing[0], /npm|node |setup-node|actions\/checkout/);
+});
+
+test('the release workflow refuses a tag whose commit is not on main', () => {
+  const workflow = readFileSync(join(import.meta.dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+  const check = workflow.slice(workflow.indexOf('\n  check:\n'), workflow.indexOf('\n  sign:\n'));
+  assert.match(check, /git merge-base --is-ancestor "\$GITHUB_SHA" FETCH_HEAD/);
+  assert.match(workflow, /\n {2}sign:\n {4}needs: check\n/);
+});
