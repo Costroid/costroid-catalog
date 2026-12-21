@@ -53,6 +53,7 @@ const FINDINGS = [
   /^\| [a-z][a-z-]* (?=\|(?! 0 \| 0 \| 0 \|))/,
   /^.+: no sheet prices it$/,
   /^.+: its price (?=.*, with no later price\.)/,
+  /^.+: its page announces .+, and no sheet prices it\./,
   /^The `\w+` job failed before it printed a result\./,
 ];
 const findingOf = (line) => FINDINGS.map((pattern) => pattern.exec(line)?.[0]).find(Boolean);
