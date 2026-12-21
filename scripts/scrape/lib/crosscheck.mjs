@@ -31,6 +31,11 @@ const OPENROUTER_ATTRIBUTE = {
 const inForce = (row, sheetDate) =>
   row.EffectiveStart <= sheetDate && (row.EffectiveEnd === null || row.EffectiveEnd > sheetDate);
 
+const firstPartySheets = (sheets) =>
+  sheets.map(({ Provider }) => Provider).filter((provider) => FIRST_PARTY.has(provider));
+
+const listed = (words) => (words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words.at(-1)}`);
+
 function pricedRows(sheets) {
   return sheets
     .filter(({ Provider }) => FIRST_PARTY.has(Provider))
@@ -163,11 +168,14 @@ function unlistedOnOpenRouter(sheets, listing) {
   const known = new Set(
     pricedRows(sheets).map(({ provider, row }) => openrouterId(provider, { ...row, ServiceTier: 'standard' })),
   );
-  const prefixes = ['anthropic/', 'openai/', 'google/'];
+  const prefixes = firstPartySheets(sheets).map((provider) => `${provider}/`);
   return listing
     .map(({ id }) => id)
     .filter((id) => prefixes.some((prefix) => id.startsWith(prefix)) && !id.includes(':') && !known.has(id));
 }
+
+const KINDS_UNLISTED =
+  ' Image, audio, open-weight and dated snapshot ids are among them, and so are the `-pro` variants and Gemini 3.5 and 3.7 Flash, which the provider pages do not list.';
 
 function table(header, rows) {
   const line = (cells) => `| ${cells.join(' | ')} |`;
@@ -214,34 +222,10 @@ function sourceSection(title, source, { tally, disagreements, absentModels }) {
   ];
 }
 
-export function buildCrosscheck({ sheets, litellm, openrouter, sources, version }) {
-  const entries = pricedRows(sheets);
-  const lite = compareAll(
-    entries,
-    (provider, row) => litellmEntry(litellm, provider, row),
-    litellmValue,
-    (provider, row) => `${provider}/${row.ModelId}`,
-  );
-  const listing = new Map(openrouter.data.map((entry) => [entry.id, entry]));
-  const router = compareAll(
-    entries.filter(({ row }) => ['standard', 'batch'].includes(row.ServiceTier)),
-    (provider, row) => listing.get(openrouterId(provider, row)),
-    openrouterValue,
-    openrouterId,
-  );
-  const resold = compareResellers(sheets);
-  const unlisted = unlistedOnOpenRouter(sheets, openrouter.data);
-  const source = (id) => sources.find((candidate) => candidate.id === id);
-
-  const lines = [
-    `# Catalog ${version}: cross-check against LiteLLM and OpenRouter`,
-    '',
-    "Every sheet price comes from the provider's own page. The LiteLLM map and the OpenRouter listing are compared with the sheets and never feed them. A disagreement is a finding to read against the provider page; the sheet does not move because of it.",
-    '',
-    'The comparison covers Anthropic, OpenAI and Google rows in force on the sheet date, exact to the digit after both sides are expressed in USD per 1,000,000 tokens. "No such field" means the source has the model and no value for that tier, context or token class. OpenRouter is compared on the standard and batch tiers only, because its listing has no field for the others.',
-    '',
-    ...sourceSection('LiteLLM', source('litellm-map'), lite),
-    ...sourceSection('OpenRouter', source('openrouter-listing'), router),
+// Nothing where the release read no reseller's page.
+function resellerSection(sheets, resold) {
+  if (sheets.every(({ Provider }) => FIRST_PARTY.has(Provider))) return [];
+  return [
     '## Resellers against first-party sheets',
     '',
     `Copilot and Cursor state per-token rates. Those were compared with the first-party sheets on the same tier, for ${resold.compared} rows. Tier thresholds are compared separately because the same model can bill long context from a different token count.`,
@@ -270,9 +254,51 @@ export function buildCrosscheck({ sheets, litellm, openrouter, sources, version 
       `${sheet} models with no first-party row on these sheets: ${[...models].sort().join(', ')}.`,
       '',
     ]),
+  ];
+}
+
+// A sheet carried from an earlier release was compared in that release's report, with the snapshots of its day.
+export function buildCrosscheck({ sheets, carried = [], litellm, openrouter, sources, version }) {
+  const entries = pricedRows(sheets);
+  const lite = compareAll(
+    entries,
+    (provider, row) => litellmEntry(litellm, provider, row),
+    litellmValue,
+    (provider, row) => `${provider}/${row.ModelId}`,
+  );
+  const listing = new Map(openrouter.data.map((entry) => [entry.id, entry]));
+  const router = compareAll(
+    entries.filter(({ row }) => ['standard', 'batch'].includes(row.ServiceTier)),
+    (provider, row) => listing.get(openrouterId(provider, row)),
+    openrouterValue,
+    openrouterId,
+  );
+  const resold = compareResellers(sheets);
+  const unlisted = unlistedOnOpenRouter(sheets, openrouter.data);
+  const source = (id) => sources.find((candidate) => candidate.id === id);
+  const prefixes = listed(firstPartySheets(sheets).map((provider) => `\`${provider}/\``));
+
+  const lines = [
+    `# Catalog ${version}: cross-check against LiteLLM and OpenRouter`,
+    '',
+    "Every sheet price comes from the provider's own page. The LiteLLM map and the OpenRouter listing are compared with the sheets and never feed them. A disagreement is a finding to read against the provider page; the sheet does not move because of it.",
+    '',
+    `The comparison covers ${listed(sheets.filter(({ Provider }) => FIRST_PARTY.has(Provider)).map(({ ServiceProviderName }) => ServiceProviderName))} rows in force on the sheet date, exact to the digit after both sides are expressed in USD per 1,000,000 tokens. "No such field" means the source has the model and no value for that tier, context or token class. OpenRouter is compared on the standard and batch tiers only, because its listing has no field for the others.`,
+    '',
+    ...(carried.length === 0
+      ? []
+      : [
+          `The ${listed(carried.map(({ Provider }) => Provider))} sheets are carried from an earlier release, which compared them, so they are left out here.`,
+          '',
+        ]),
+    ...sourceSection('LiteLLM', source('litellm-map'), lite),
+    ...sourceSection('OpenRouter', source('openrouter-listing'), router),
+    ...resellerSection(sheets, resold),
     '## Listed by OpenRouter, absent from the provider sheets',
     '',
-    `${unlisted.length} OpenRouter ids under \`anthropic/\`, \`openai/\` and \`google/\` match no row. Image, audio, open-weight and dated snapshot ids are among them, and so are the \`-pro\` variants and Gemini 3.5 and 3.7 Flash, which the provider pages do not list. None gets a row from this listing: ${unlisted.map((id) => `\`${id}\``).join(', ')}.`,
+    unlisted.length === 0
+      ? `Every OpenRouter id under ${prefixes} has a row.`
+      : `${unlisted.length} OpenRouter ids under ${prefixes} match no row.${carried.length === 0 ? KINDS_UNLISTED : ''} None gets a row from this listing: ${unlisted.map((id) => `\`${id}\``).join(', ')}.`,
     '',
   ];
   return { markdown: lines.join('\n'), lite, router, resold, unlisted };
