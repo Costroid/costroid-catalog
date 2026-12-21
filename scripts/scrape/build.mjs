@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { renderDiff } from './lib/diff.mjs';
 import { unpricedModels } from './lib/unpriced.mjs';
 import {
+  announcedCheck,
   buildEachSheet,
   buildSheets,
   carriedFrom,
@@ -42,7 +43,8 @@ const USAGE = `usage:
   build.mjs --ending [--version <x.y.z>] [--on <yyyy-mm-dd>]
                                                 name each price of a release, the newest by default, that ends
                                                 within ${ENDING_WINDOW_DAYS} days of <yyyy-mm-dd>, today by default, with no
-                                                later price; exit 1 if one does
+                                                later price, and each price a page announces that no sheet
+                                                carries; exit 1 if one ends, or once an announced one has begun
   build.mjs --unpriced [--pages <dir>] [--on <yyyy-mm-dd>]
                                                 name each text model LiteLLM's saved map prices and the newest
                                                 release does not; exit 1 if there is one
@@ -252,16 +254,18 @@ function diffNewest(directory) {
 // Reads one release alone, so a price that will lapse is known before its day, whatever the pages say.
 function checkEnding(version, on) {
   if (!existsSync(join(SHEETS, version))) throw new Error(`sheets/${version} does not exist`);
-  const { lines, summary } = endingCheck(readRelease(version), on);
+  const sheets = readRelease(version);
+  const { lines, summary } = endingCheck(sheets, on);
+  const announced = announcedCheck(sheets, on);
   const window = `within ${ENDING_WINDOW_DAYS} days of ${on}`;
-  if (lines.length === 0) {
-    console.log(`No price of ${version} ends ${window} without a later price.`);
-    return true;
+  if (lines.length === 0) console.log(`No price of ${version} ends ${window} without a later price.`);
+  else {
+    console.log(`prices of ${version} end ${window} with no later price`);
+    for (const line of lines) console.log(line);
+    console.log(summary);
   }
-  console.log(`prices of ${version} end ${window} with no later price`);
-  for (const line of lines) console.log(line);
-  console.log(summary);
-  return false;
+  for (const { line } of announced) console.log(line);
+  return lines.length === 0 && !announced.some(({ due }) => due);
 }
 
 // Reads no provider page, so a page no parser reads never hides a model that is new on it.

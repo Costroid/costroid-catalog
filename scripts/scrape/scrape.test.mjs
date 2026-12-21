@@ -14,6 +14,7 @@ import { moneyOf, parseTables, stripMarkup } from './lib/markdown.mjs';
 import { makeRowFactory } from './lib/rows.mjs';
 import {
   boundingFallback,
+  announcedCheck,
   buildEachSheet,
   buildSheets,
   carriedFrom,
@@ -2014,6 +2015,31 @@ describe('the ending check', () => {
     const left = [{ Provider: 'openai', SheetDate: '2026-11-22', rows: [row] }];
     assert.deepEqual(endingCheck(left, ON).lines, []);
     assert.deepEqual(modelsEndingWhole(left), [{ provider: 'openai', model: 'gpt-x', from: '2026-12-05' }]);
+  });
+
+  test('names a price a page announces until a sheet carries it, and fails from its day', () => {
+    const notice = { provider: 'openai', tokenClasses: ['cache_write_5m'], read: SHEET_DATE, from: '2026-12-05' };
+    const announced = [{ ...notice, what: 'cache writes at a price' }];
+    const sheets = sheetOf(following('2026-12-05'));
+    const line = 'openai: its page announces cache writes at a price from 2026-12-05, and no sheet prices it.';
+    assert.deepEqual(announcedCheck(sheets, '2026-12-04', announced), [
+      { due: false, line: `${line} Read the page again on 2026-12-05.` },
+    ]);
+    assert.deepEqual(announcedCheck(sheets, '2026-12-05', announced), [
+      { due: true, line: `${line} Read the page again today.` },
+    ]);
+    const write = factory.price(source, { ModelId: 'gpt-x', TokenClass: 'cache_write_5m', ListUnitPrice: '1.00' });
+    assert.deepEqual(announcedCheck(sheetOf(write), '2026-12-05', announced), []);
+    assert.deepEqual(announcedCheck(sheets, '2026-12-05', [{ ...announced[0], read: '2026-11-30' }]), []);
+  });
+
+  test('Google cache writes fail the ending check of 0.4.8 from January 12, 2027', () => {
+    const check = (on) =>
+      spawnSync(process.execPath, [BUILD, '--ending', '--version', '0.4.8', '--on', on], { encoding: 'utf8' });
+    const before = check('2027-01-11');
+    assert.equal(before.status, 0);
+    assert.match(before.stdout, /^google: its page announces cache writes on Gemini 4 models .* on 2027-01-12\.$/m);
+    assert.equal(check('2027-01-12').status, 1);
   });
 
   test('the watch ending check fails on release 0.4.3 as of 2026-11-25 and passes on 0.4.4', () => {

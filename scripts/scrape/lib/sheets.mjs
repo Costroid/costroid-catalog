@@ -1,3 +1,4 @@
+import { ANNOUNCED } from '../announced.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -517,6 +518,22 @@ export function endingCheck(sheets, on, days = ENDING_WINDOW_DAYS) {
     lines: lapsing.map(lapseLine),
     summary: `${plural(lapsing.length, 'model')} ${lapsing.length === 1 ? 'loses' : 'lose'} a price with nothing after it. A new release carries the price that follows, or the fallback prices the model from the day shown.`,
   };
+}
+
+// The announced prices no sheet carries yet. One is due from its day on: a page read then can show the price.
+export function announcedCheck(sheets, on, announced = ANNOUNCED) {
+  return announced
+    .filter(({ provider, tokenClasses, read }) => {
+      const { SheetDate, rows } = sheets.find(({ Provider }) => Provider === provider);
+      return (
+        SheetDate >= read &&
+        !rows.some(({ RowType, TokenClass }) => RowType === 'unit_price' && tokenClasses.includes(TokenClass))
+      );
+    })
+    .map(({ provider, from, what }) => ({
+      due: from <= on,
+      line: `${provider}: its page announces ${what} from ${from}, and no sheet prices it. ${from <= on ? 'Read the page again today.' : `Read the page again on ${from}.`}`,
+    }));
 }
 
 // A start the page does not state is the day it was read, so it is left out of a comparison between two readings.
