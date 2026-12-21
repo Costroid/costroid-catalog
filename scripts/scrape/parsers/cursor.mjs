@@ -14,7 +14,9 @@ const PRICE = '(\\$\\d+(?:\\.\\d+)?\\/M|-)';
 const PRICE_LINE = new RegExp(
   `^\\* (.+) \\(([^()]+)\\): input ${PRICE}, cache write ${PRICE}, cache read ${PRICE}, output ${PRICE}$`,
 );
-const LOOKS_PRICED = /^\* .*: input \$/;
+// "* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free"
+const FREE_LINE = /^\* (.+) \([^()]+\): input free, cache write (?:free|-), cache read (?:free|-), output free$/;
+const LOOKS_PRICED = /^\* .*: input (?:\$|free)/;
 const HEADING = /^#{1,6} (.+)$/;
 
 const amountOf = (cell) => (cell === '-' ? null : cell.slice(1, -'/M'.length));
@@ -25,9 +27,10 @@ function readModel(name) {
   return fast ? { name: name.slice(0, fast.index), tier: { ServiceTier: 'fast' } } : { name, tier: {} };
 }
 
-// Each price line with the list it sits in. A price line under a heading the parser does not know stops the build.
+// Each price line with the list it sits in, and the models the page prints as free. A price line under a heading the parser does not know stops the build.
 function priceLines(page) {
   const found = [];
+  const free = [];
   const seen = new Set();
   let heading = null;
   for (const line of page.split('\n').map((text) => text.trim())) {
@@ -44,6 +47,11 @@ function priceLines(page) {
         throw new Error(`cursor: a price line under the unknown heading ${JSON.stringify(heading)}`);
       continue;
     }
+    const given = FREE_LINE.exec(line);
+    if (given) {
+      free.push(given[1]);
+      continue;
+    }
     const match = PRICE_LINE.exec(line);
     if (!match) throw new Error(`cursor: unread price line ${JSON.stringify(line)}`);
     found.push({ list, match });
@@ -51,7 +59,7 @@ function priceLines(page) {
   for (const heading of REQUIRED_LISTS) {
     if (!seen.has(heading)) throw new Error(`cursor: no "${heading}" list on the page`);
   }
-  return found;
+  return { found, free };
 }
 
 // The page states the exemption as a rule, not a list: every cache-read price of the model below the threshold.
@@ -121,7 +129,8 @@ export function parse(pages, factory, earlier) {
   const pricing = pages['cursor-pricing'];
   const page = pricing.text;
   const thirdParty = new Set();
-  const listed = priceLines(page).flatMap(({ list, match }) => {
+  const { found, free } = priceLines(page);
+  const listed = found.flatMap(({ list, match }) => {
     const [, label, publisher, input, cacheWrite, cacheRead, output] = match;
     const { name, tier } = readModel(label);
     const identity = {
@@ -196,6 +205,10 @@ export function parse(pages, factory, earlier) {
         reason:
           'The page lists each variant as a model with its own prices and states no input length where they apply. Each is carried under its own name, and the base model keeps the input-length rows the earlier sheet read.',
       },
+      ...free.map((name) => ({
+        item: `${name}, which the page prints as free`,
+        reason: 'The sheet carries no price of zero, so the model has no row.',
+      })),
       { item: 'Credit rate', reason: 'The page sells prepaid credit at model rates and states no unit conversion.' },
       {
         item: 'Weekly pool draw-down rates',

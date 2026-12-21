@@ -431,10 +431,10 @@ export function priceEndings(sheets) {
 
 // A unit price that ends on a date with no row following it. From that day the sheet names no price
 // for the model, so its fallback prices it.
-export function pricesEndingUnfollowed(sheets) {
+export function pricesEndingUnfollowed(sheets, wanted = () => true) {
   const found = new Map();
   for (const { provider, row, followers } of priceEndings(sheets)) {
-    if (followers.length > 0) continue;
+    if (followers.length > 0 || !wanted(provider, row)) continue;
     const { ModelId: model, EffectiveEnd: from } = row;
     found.set(`${provider} ${model} ${from}`, { provider, model, from });
   }
@@ -503,10 +503,12 @@ function tiersLapsing(sheets, { provider, model, from }) {
 // Each price that ends within `days` of the day `on` with no later price, one line per model and day, naming
 // the days left before the fallback prices the model, or the tiers that lapse while the model keeps other prices.
 // A price that has already ended has none left. A price that had ended by its sheet's own date was known when the
-// release was built, and its report names the model.
+// release was built, and its report names the model. So was the end of a price the page no longer lists: no
+// reading of the page can give it a later price.
 export function endingCheck(sheets, on, days = ENDING_WINDOW_DAYS) {
   const sheetDate = new Map(sheets.map(({ Provider, SheetDate }) => [Provider, SheetDate]));
-  const lapsing = pricesEndingUnfollowed(sheets)
+  const onThePage = (provider, { RetrievalDate }) => RetrievalDate >= sheetDate.get(provider);
+  const lapsing = pricesEndingUnfollowed(sheets, onThePage)
     .filter(({ provider, from }) => from > sheetDate.get(provider))
     .map((ending) => ({ ...ending, daysLeft: daysFrom(on, ending.from), tiers: tiersLapsing(sheets, ending) }))
     .filter(({ daysLeft }) => daysLeft <= days)
