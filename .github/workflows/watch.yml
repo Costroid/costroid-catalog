@@ -1,6 +1,11 @@
 name: watch
 
-# Two checks, once a day. Each job fails on its own, and a third job makes a failure seen.
+# Three checks, once a day. Each job fails on its own, and a last job makes a failure seen.
+#
+# models: names each text model LiteLLM's price map lists for Anthropic, OpenAI and Google that the newest release
+# does not price, which the fallback prices until a release carries it. It reads no provider page, so it still names a
+# new model on a day a page's shape has changed. The map names a model and is never the source of a price. A model left
+# out on purpose is listed in scripts/scrape/known-unpriced.mjs with its reason.
 #
 # pages: reads the provider pages and fails when they no longer build to the newest release. The first
 # line of the log says "page shape changed" when a parser cannot read its page, "prices changed" when
@@ -13,10 +18,11 @@ name: watch
 # dated on or after that day carries it. A model its page no longer lists is left to the release report,
 # because no reading of the page can give it a later price.
 #
-# issue: runs only when a check failed. It opens one issue titled "The daily watch is failing", or updates
-# the one that is open, with the newest failed run, the day the failure began, and what each failed check
-# printed. It closes nothing: a person reads the run, fixes the cause and closes the issue. It is the only
-# job that may write issues.
+# issue: opens one issue titled "The daily watch is failing" when a check fails, or updates the one that is open, with
+# the newest failed run, the day the failure began, and what each failed check printed. An edit to an issue notifies
+# no one, so the issue is assigned to a maintainer, and a finding it does not name yet is also written as a comment.
+# The first run that passes every check closes it. A run on another branch leaves the issue alone. It is the only job
+# that may write issues.
 
 on:
   schedule:
@@ -27,6 +33,31 @@ permissions:
   contents: read
 
 jobs:
+  models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      report: ${{ steps.models.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - name: Fetch LiteLLM's price map
+        run: |
+          cp -R scripts/scrape "$RUNNER_TEMP/scrape"
+          node "$RUNNER_TEMP/scrape/fetch.mjs" --only litellm-map
+      - name: Name every text model of the map that the newest release does not price
+        id: models
+        run: |
+          status=0
+          node scripts/scrape/build.mjs --unpriced --pages "$RUNNER_TEMP/scrape/testdata" > "$RUNNER_TEMP/models.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/models.txt"
+          echo "report=$(base64 -w0 "$RUNNER_TEMP/models.txt")" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
   pages:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -75,8 +106,8 @@ jobs:
           exit "$status"
 
   issue:
-    needs: [pages, ending]
-    if: failure()
+    needs: [models, pages, ending]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -90,9 +121,12 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
-      - name: Open or update the issue that says the watch is failing
+      - name: Open, update or close the issue that says the watch is failing
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          WATCH_ASSIGNEE: erenozen
+          MODELS_RESULT: ${{ needs.models.result }}
+          MODELS_REPORT: ${{ needs.models.outputs.report }}
           PAGES_RESULT: ${{ needs.pages.result }}
           PAGES_REPORT: ${{ needs.pages.outputs.report }}
           ENDING_RESULT: ${{ needs.ending.result }}
