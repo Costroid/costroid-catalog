@@ -36,6 +36,7 @@ import {
   sheetFileName,
   TESTDATA,
 } from './lib/sheets.mjs';
+import { unpricedModels } from './lib/unpriced.mjs';
 import * as anthropicParser from './parsers/anthropic.mjs';
 import * as copilotParser from './parsers/copilot.mjs';
 import * as cursorParser from './parsers/cursor.mjs';
@@ -1866,6 +1867,73 @@ describe('the build script', () => {
     const watch = run('--diff', '--only', 'anthropic');
     assert.equal(watch.status, 2);
     assert.match(watch.stderr, /--only goes with --version alone/);
+  });
+});
+
+describe('the check for models with no price', () => {
+  const listed = (litellm_provider, more = {}) => ({
+    litellm_provider,
+    mode: 'chat',
+    input_cost_per_token: 4e-6,
+    ...more,
+  });
+  // One model of each provider that release 0.4.6 prices, so every provider is on the map.
+  const priced = {
+    'claude-opus-5-5': listed('anthropic'),
+    'gpt-6.2-astra': listed('openai'),
+    'gemini/gemini-4-carbon': listed('gemini'),
+  };
+  const release = readRelease('0.4.6');
+  const unpriced = (map, on = '2026-12-21') =>
+    unpricedModels(release, { ...priced, ...map }, on).map(({ provider, model }) => `${provider} ${model}`);
+
+  test('names a new text model of each provider, once', () => {
+    assert.deepEqual(unpriced({}), []);
+    assert.deepEqual(
+      unpriced({
+        'claude-opus-5-6': listed('anthropic'),
+        'gpt-6.3-astra': listed('openai', { mode: 'responses' }),
+        'gemini-helium': listed('gemini'),
+        'gemini/gemini-helium': listed('gemini'),
+      }),
+      ['anthropic claude-opus-5-6', 'openai gpt-6.3-astra', 'google gemini-helium'],
+    );
+  });
+
+  test('leaves out what the catalog does not price and what a person listed', () => {
+    assert.deepEqual(
+      unpriced({
+        'gpt-6.2-astra-2026-11-20': listed('openai'),
+        'ft:gpt-9': listed('openai'),
+        'gpt-image-9': listed('openai', { mode: 'image_generation' }),
+        'gemini/gemma-9': listed('gemini', { input_cost_per_token: 0 }),
+        'gpt-3.5-turbo-16k': listed('openai', { deprecation_date: '2026-10-23' }),
+        'gpt-audio-2025-08-28': listed('openai'),
+        'openrouter/openai/gpt-9': listed('openrouter'),
+      }),
+      [],
+    );
+  });
+
+  test('a map that lists no model of a provider is refused, so an empty map never passes', () => {
+    assert.throws(() => unpricedModels(release, {}, '2026-12-21'), /the map lists no anthropic model/);
+  });
+
+  test('the watch check exits 1 on a new model though it reads no page', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'catalog-unpriced-'));
+    const check = (map) => {
+      writeFileSync(join(directory, 'map.json'), JSON.stringify({ ...priced, ...map }));
+      writeFileSync(join(directory, 'SOURCES.json'), JSON.stringify([{ id: 'litellm-map', file: 'map.json' }]));
+      return spawnSync(process.execPath, [BUILD, '--unpriced', '--pages', directory], { encoding: 'utf8' });
+    };
+    try {
+      assert.equal(check({}).status, 0);
+      const found = check({ 'claude-opus-99': listed('anthropic') });
+      assert.equal(found.status, 1);
+      assert.equal(found.stdout.split('\n')[1], 'anthropic claude-opus-99: no sheet prices it');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 

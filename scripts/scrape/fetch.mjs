@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { CROSSCHECKS, PAGES } from './sources.mjs';
 
 const TESTDATA = join(dirname(fileURLToPath(import.meta.url)), 'testdata');
@@ -48,9 +49,19 @@ async function save(page, retrievedAt) {
   };
 }
 
+// With --only <id>, fetches the one source the id names.
+function wanted() {
+  const { only } = parseArgs({ options: { only: { type: 'string' } } }).values;
+  const all = [...PAGES, ...CROSSCHECKS];
+  if (only === undefined) return all;
+  const named = all.filter(({ id }) => id === only);
+  if (named.length === 0) throw new Error(`--only takes ${all.map(({ id }) => id).join(', ')}, not ${only}`);
+  return named;
+}
+
 const retrievedAt = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const sources = [];
-for (const page of [...PAGES, ...CROSSCHECKS]) {
+for (const page of wanted()) {
   const entry = await save(page, retrievedAt);
   sources.push(entry);
   console.log(`${entry.id}: ${entry.bytes} bytes, sha256 ${entry.sha256}`);

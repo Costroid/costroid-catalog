@@ -11,6 +11,8 @@ const WATCH = join(import.meta.dirname, '..', '.github', 'workflows', 'watch.yml
 const REPO = 'Costroid/costroid-catalog';
 const TOKEN = 'token-for-the-stand-in';
 
+const PAGES_TABLE = '| openai | 2 | 0 | 0 |\n| cursor | 34 | 0 | 7 |';
+
 const PAGES_REPORT = [
   'page shape changed and prices changed',
   'The google parser cannot read its page: google: unread reroute under Gemini 9 Pro: "Gemini 9 Pro is deprecated."',
@@ -21,8 +23,7 @@ const PAGES_REPORT = [
   '',
   '| Sheet | Added | Removed | Changed |',
   '| ----- | ----- | ------- | ------- |',
-  '| openai | 2 | 0 | 0 |',
-  '| cursor | 34 | 0 | 7 |',
+  PAGES_TABLE,
   '',
   '## Added',
   '',
@@ -36,6 +37,14 @@ const ENDING_REPORT = [
   'prices of 0.4.6 end within 14 days of 2026-12-10 with no later price',
   'google gemini-9-pro: its price ends in 5 days, with no later price. Read the page again on 2026-12-15. The fallback prices the model from 2026-12-15 until a sheet carries a later price.',
   '1 model loses a price with nothing after it. A new release carries the price that follows, or the fallback prices the model from the day shown.',
+  '',
+].join('\n');
+
+const MODELS_REPORT = [
+  'models with no price in 0.4.6',
+  'openai gpt-9: no sheet prices it',
+  'google gemini-9: no sheet prices it',
+  "LiteLLM's map names these models and is not the source of a price.",
   '',
 ].join('\n');
 
@@ -80,6 +89,7 @@ async function standIn(openIssues) {
     if (route === `GET /repos/${REPO}/actions/workflows/9/runs`) return answer(200, { workflow_runs: HISTORY });
     if (route === `GET /repos/${REPO}/issues`) return answer(200, openIssues);
     if (route === `PATCH /repos/${REPO}/issues/7`) return answer(200, { number: 7 });
+    if (route === `POST /repos/${REPO}/issues/7/comments`) return answer(201, { id: 9 });
     if (route === `POST /repos/${REPO}/issues`) return answer(201, { number: 8 });
     return answer(404, { message: 'Not Found' });
   });
@@ -91,8 +101,10 @@ const encoded = (text) => Buffer.from(text).toString('base64');
 
 // Runs the script as the watch runs it, against the stand-in, and returns what it printed and what it sent.
 async function watchIssue({
+  models = 'success',
   pages = 'success',
   ending = 'success',
+  modelsReport = '',
   pagesReport = '',
   endingReport = '',
   open = [],
@@ -107,6 +119,9 @@ async function watchIssue({
         GITHUB_REPOSITORY: REPO,
         GITHUB_RUN_ID: runId,
         GITHUB_TOKEN: TOKEN,
+        WATCH_ASSIGNEE: 'maintainer',
+        MODELS_RESULT: models,
+        MODELS_REPORT: encoded(modelsReport),
         PAGES_RESULT: pages,
         PAGES_REPORT: encoded(pagesReport),
         ENDING_RESULT: ending,
@@ -136,6 +151,7 @@ describe('the issue the watch opens when it fails', () => {
     assert.deepEqual(listed.query, { state: 'open', creator: 'github-actions[bot]', per_page: '100' });
     const [opened] = sent(requests, 'POST');
     assert.equal(opened.body.title, TITLE);
+    assert.deepEqual(opened.body.assignees, ['maintainer']);
     const { body } = opened.body;
     assert.match(body, /^The scheduled watch has failed on every run since 2026-12-03\./);
     assert.match(
@@ -155,11 +171,64 @@ describe('the issue the watch opens when it fails', () => {
     assert.equal(sent(requests, 'PATCH').length, 0);
   });
 
+  test('names a model with no price before the page a parser cannot read', async () => {
+    const { requests } = await watchIssue({
+      models: 'failure',
+      modelsReport: MODELS_REPORT,
+      pages: 'failure',
+      pagesReport: PAGES_REPORT,
+    });
+    const { body } = sent(requests, 'POST')[0].body;
+    assert.match(body, /^- Failed checks: `models`, `pages`$/m);
+    assert.ok(body.indexOf('openai gpt-9: no sheet prices it') < body.indexOf('The google parser cannot read'));
+  });
+
+  test('comments on the open issue once for each finding its text does not hold', async () => {
+    const failing = {
+      models: 'failure',
+      modelsReport: MODELS_REPORT,
+      pages: 'failure',
+      pagesReport: PAGES_REPORT,
+      ending: 'failure',
+      endingReport: ENDING_REPORT,
+    };
+    const known = [
+      'openai gpt-9: no sheet prices it',
+      'The google parser cannot read its page: google: another sentence',
+      'google gemini-9-pro: its price ends in 6 days, with no later price.',
+      '| openai | 0 | 0 | 0 |',
+      '| cursor | 12 | 0 | 7 |',
+    ].join('\n');
+    const first = await watchIssue({ ...failing, open: [{ number: 7, title: TITLE, body: known }] });
+    assert.equal(first.status, 0, first.stderr);
+    const [comment] = sent(first.requests, 'POST');
+    assert.equal(comment.path, `/repos/${REPO}/issues/7/comments`);
+    assert.equal(
+      comment.body.body,
+      [
+        `New in the run of 2026-12-05, [105](https://github.com/${REPO}/actions/runs/105):`,
+        '',
+        '```text',
+        'google gemini-9: no sheet prices it',
+        '| openai | 2 | 0 | 0 |',
+        '```',
+      ].join('\n'),
+    );
+    const { body } = sent(first.requests, 'PATCH')[0].body;
+    const again = await watchIssue({ ...failing, open: [{ number: 7, title: TITLE, body }] });
+    assert.equal(sent(again.requests, 'POST').length, 0);
+    assert.equal(sent(again.requests, 'PATCH').length, 1);
+  });
+
   test('updates the open issue and opens no second one', async () => {
     const open = [
       { number: 5, title: 'Gemini prices', user: { login: 'someone' } },
       { number: 6, title: TITLE, pull_request: { url: 'https://example.com/pull/6' } },
-      { number: 7, title: TITLE },
+      {
+        number: 7,
+        title: TITLE,
+        body: `The google parser cannot read its page: google: an earlier error\n${PAGES_TABLE}`,
+      },
     ];
     const { status, stdout, requests } = await watchIssue({ pages: 'failure', pagesReport: PAGES_REPORT, open });
     assert.equal(status, 0);
@@ -167,14 +236,34 @@ describe('the issue the watch opens when it fails', () => {
     assert.equal(sent(requests, 'POST').length, 0);
     const [updated] = sent(requests, 'PATCH');
     assert.equal(updated.path, `/repos/${REPO}/issues/7`);
-    assert.deepEqual(Object.keys(updated.body), ['body']);
+    assert.deepEqual(Object.keys(updated.body), ['body', 'assignees']);
+    const taken = [{ ...open[2], assignees: [{ login: 'someone' }] }];
+    const again = await watchIssue({ pages: 'failure', pagesReport: PAGES_REPORT, open: taken });
+    assert.deepEqual(Object.keys(sent(again.requests, 'PATCH')[0].body), ['body']);
     assert.match(updated.body.body, /First failed run: \[103\]/);
   });
 
-  test('a passing run sends nothing, so the watch closes no issue by itself', async () => {
+  test('a run that passes every check closes the open issue and names the run', async () => {
     const { status, stdout, requests } = await watchIssue({ open: [{ number: 7, title: TITLE }] });
     assert.equal(status, 0);
-    assert.equal(stdout, 'No check failed. No issue was opened or updated.\n');
+    assert.equal(stdout, 'Closed issue #7.\n');
+    assert.equal(
+      sent(requests, 'POST')[0].body.body,
+      `Every check passed in the run of 2026-12-05, [105](https://github.com/${REPO}/actions/runs/105).`,
+    );
+    assert.deepEqual(sent(requests, 'PATCH')[0].body, { state: 'closed' });
+    const quiet = await watchIssue({});
+    assert.equal(quiet.stdout, 'Every check passed. No issue is open.\n');
+    assert.ok(quiet.requests.every(({ method }) => method === 'GET'));
+  });
+
+  test('a run in which a check was cancelled changes no issue', async () => {
+    const { status, stdout, requests } = await watchIssue({
+      pages: 'cancelled',
+      open: [{ number: 7, title: TITLE }],
+    });
+    assert.equal(status, 0);
+    assert.equal(stdout, 'No check failed and not every check ran. No issue was changed.\n');
     assert.deepEqual(requests, []);
   });
 
@@ -220,17 +309,17 @@ describe('the issue the watch opens when it fails', () => {
     assert.equal(summarise(report), report.trimEnd());
   });
 
-  test('only the issue job of the watch may write issues, and only after a check failed', () => {
+  test('only the issue job of the watch may write issues, and only for a run on main', () => {
     const workflow = readFileSync(WATCH, 'utf8');
     const jobs = workflow
       .split(/^jobs:$/m)[1]
       .split(/^ {2}(?=\S)/m)
       .filter((job) => job.trim() !== '');
     const named = Object.fromEntries(jobs.map((job) => [job.split(':')[0], job]));
-    assert.deepEqual(Object.keys(named), ['pages', 'ending', 'issue']);
+    assert.deepEqual(Object.keys(named), ['models', 'pages', 'ending', 'issue']);
     assert.equal(workflow.match(/issues: write/g).length, 1);
-    assert.match(named.issue, /^ {4}needs: \[pages, ending\]$/m);
-    assert.match(named.issue, /^ {4}if: failure\(\)$/m);
+    assert.match(named.issue, /^ {4}needs: \[models, pages, ending\]$/m);
+    assert.match(named.issue, /^ {4}if: \$\{\{ !cancelled\(\) && github\.ref == 'refs\/heads\/main' \}\}$/m);
     assert.match(named.issue, /^ {6}issues: write$/m);
     assert.match(workflow.split(/^jobs:$/m)[0], /^permissions:\n {2}contents: read\n/m);
   });

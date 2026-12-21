@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { renderDiff } from './lib/diff.mjs';
+import { unpricedModels } from './lib/unpriced.mjs';
 import {
   buildEachSheet,
   buildSheets,
@@ -42,6 +43,9 @@ const USAGE = `usage:
                                                 name each price of a release, the newest by default, that ends
                                                 within ${ENDING_WINDOW_DAYS} days of <yyyy-mm-dd>, today by default, with no
                                                 later price; exit 1 if one does
+  build.mjs --unpriced [--pages <dir>] [--on <yyyy-mm-dd>]
+                                                name each text model LiteLLM's saved map prices and the newest
+                                                release does not; exit 1 if there is one
 
 <dir> holds SOURCES.json and the files it names, as npm run fetch writes them. It defaults to scripts/scrape/testdata.`;
 
@@ -260,6 +264,24 @@ function checkEnding(version, on) {
   return false;
 }
 
+// Reads no provider page, so a page no parser reads never hides a model that is new on it.
+function checkUnpriced(directory, on) {
+  const source = readSources(directory).find(({ id }) => id === 'litellm-map');
+  if (!source) throw new Error('no saved litellm-map: run fetch.mjs --only litellm-map');
+  const map = JSON.parse(readFileSync(join(directory, source.file), 'utf8'));
+  const found = unpricedModels(readRelease(CATALOG_VERSION), map, on);
+  if (found.length === 0) {
+    console.log(`${CATALOG_VERSION} prices every text model LiteLLM's map lists for the providers compared with it.`);
+    return true;
+  }
+  console.log(`models with no price in ${CATALOG_VERSION}`);
+  for (const { provider, model } of found) console.log(`${provider} ${model}: no sheet prices it`);
+  console.log(
+    "LiteLLM's map names these models and is never the source of a price. Read each on its provider's page, then release a sheet that carries it, or name it in known-unpriced.mjs with the reason it is left out.",
+  );
+  return false;
+}
+
 function providersOf(text) {
   const names = text.split(',');
   const unknown = names.filter((name) => !PROVIDERS.includes(name));
@@ -283,21 +305,20 @@ try {
       check: { type: 'boolean', default: false },
       diff: { type: 'boolean', default: false },
       ending: { type: 'boolean', default: false },
+      unpriced: { type: 'boolean', default: false },
       on: { type: 'string' },
       only: { type: 'string' },
     },
   }));
-  if ([options.check, options.diff, options.ending].filter(Boolean).length > 1)
-    throw new Error('--check, --diff and --ending are separate modes');
+  const modes = [options.check, options.diff, options.ending, options.unpriced].filter(Boolean).length;
+  if (modes > 1) throw new Error('--check, --diff, --ending and --unpriced are separate modes');
   if (options.only !== undefined) {
-    if (options.check || options.diff || options.ending) throw new Error('--only goes with --version alone');
+    if (modes > 0) throw new Error('--only goes with --version alone');
     options.only = providersOf(options.only);
   }
-  if (options.ending) {
-    options.version ??= CATALOG_VERSION;
-    options.on = dayOf(options.on ?? new Date().toISOString().slice(0, 10));
-  }
-  if (!options.diff) versionParts(options.version);
+  if (options.ending) options.version ??= CATALOG_VERSION;
+  options.on = dayOf(options.on ?? new Date().toISOString().slice(0, 10));
+  if (!options.diff && !options.unpriced) versionParts(options.version);
 } catch (error) {
   console.error(`${error.message}\n\n${USAGE}`);
   process.exit(2);
@@ -306,6 +327,7 @@ try {
 const directory = resolve(options.pages);
 try {
   if (options.diff) process.exit(diffNewest(directory) ? 0 : 1);
+  if (options.unpriced) process.exit(checkUnpriced(directory, options.on) ? 0 : 1);
   if (options.ending) process.exit(checkEnding(options.version, options.on) ? 0 : 1);
   if (options.check) process.exit(checkRelease(options.version, directory) ? 0 : 1);
   writeRelease(options.version, directory, options.only);
