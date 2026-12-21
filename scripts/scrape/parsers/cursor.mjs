@@ -10,16 +10,20 @@ const CACHE_WRITE = 'cache_write_unspecified';
 // cache read $0.5/M, output $6/M". Included models draw from the plan's pool; the others are third-party models.
 const PRICE_LISTS = { 'Included models': 'included', 'Model pricing': 'third-party', 'Older models': 'third-party' };
 const REQUIRED_LISTS = ['Included models', 'Model pricing'];
-const PRICE = '(\\$\\d+(?:\\.\\d+)?\\/M|-)';
+const PRICE = '(\\$\\d+(?:\\.\\d+)?\\/M|free|-)';
 const PRICE_LINE = new RegExp(
   `^\\* (.+) \\(([^()]+)\\): input ${PRICE}, cache write ${PRICE}, cache read ${PRICE}, output ${PRICE}$`,
 );
-// "* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free"
-const FREE_LINE = /^\* (.+) \([^()]+\): input free, cache write (?:free|-), cache read (?:free|-), output free$/;
 const LOOKS_PRICED = /^\* .*: input (?:\$|free)/;
 const HEADING = /^#{1,6} (.+)$/;
 
-const amountOf = (cell) => (cell === '-' ? null : cell.slice(1, -'/M'.length));
+// A price of zero stands only where the page prints the word "free", as in "* Muse Ember 1.1 (Meta): input free,
+// cache write -, cache read free, output free". A dash is no price, and has no row.
+function priceOf(cell) {
+  if (cell === '-') return null;
+  if (cell === 'free') return { ListUnitPrice: '0', Note: 'The page prints this price as "free".' };
+  return { ListUnitPrice: cell.slice(1, -'/M'.length) };
+}
 
 // "Composer 2.5 (Fast)", "Grok 4.7 Fast" and "Claude Opus 4.7 (fast mode)" are the fast tier of a model.
 function readModel(name) {
@@ -27,10 +31,9 @@ function readModel(name) {
   return fast ? { name: name.slice(0, fast.index), tier: { ServiceTier: 'fast' } } : { name, tier: {} };
 }
 
-// Each price line with the list it sits in, and the models the page prints as free. A price line under a heading the parser does not know stops the build.
+// Each price line with the list it sits in. A price line under a heading the parser does not know stops the build.
 function priceLines(page) {
   const found = [];
-  const free = [];
   const seen = new Set();
   let heading = null;
   for (const line of page.split('\n').map((text) => text.trim())) {
@@ -47,11 +50,6 @@ function priceLines(page) {
         throw new Error(`cursor: a price line under the unknown heading ${JSON.stringify(heading)}`);
       continue;
     }
-    const given = FREE_LINE.exec(line);
-    if (given) {
-      free.push(given[1]);
-      continue;
-    }
     const match = PRICE_LINE.exec(line);
     if (!match) throw new Error(`cursor: unread price line ${JSON.stringify(line)}`);
     found.push({ list, match });
@@ -59,7 +57,7 @@ function priceLines(page) {
   for (const heading of REQUIRED_LISTS) {
     if (!seen.has(heading)) throw new Error(`cursor: no "${heading}" list on the page`);
   }
-  return { found, free };
+  return found;
 }
 
 // The page states the exemption as a rule, not a list: every cache-read price of the model below the threshold.
@@ -129,8 +127,7 @@ export function parse(pages, factory, earlier) {
   const pricing = pages['cursor-pricing'];
   const page = pricing.text;
   const thirdParty = new Set();
-  const { found, free } = priceLines(page);
-  const listed = found.flatMap(({ list, match }) => {
+  const listed = priceLines(page).flatMap(({ list, match }) => {
     const [, label, publisher, input, cacheWrite, cacheRead, output] = match;
     const { name, tier } = readModel(label);
     const identity = {
@@ -142,14 +139,14 @@ export function parse(pages, factory, earlier) {
     };
     if (list === 'third-party') thirdParty.add(identity.ModelId);
     const prices = {
-      input_uncached: amountOf(input),
-      [CACHE_WRITE]: amountOf(cacheWrite),
-      cache_read: amountOf(cacheRead),
-      output: amountOf(output),
+      input_uncached: priceOf(input),
+      [CACHE_WRITE]: priceOf(cacheWrite),
+      cache_read: priceOf(cacheRead),
+      output: priceOf(output),
     };
     return Object.entries(prices)
-      .filter(([, ListUnitPrice]) => ListUnitPrice !== null)
-      .map(([TokenClass, ListUnitPrice]) => factory.price(pricing, { ...identity, TokenClass, ListUnitPrice }));
+      .filter(([, price]) => price !== null)
+      .map(([TokenClass, price]) => factory.price(pricing, { ...identity, TokenClass, ...price }));
   });
   const rows = keepRanges(listed, earlier);
 
@@ -205,10 +202,6 @@ export function parse(pages, factory, earlier) {
         reason:
           'The page lists each variant as a model with its own prices and states no input length where they apply. Each is carried under its own name, and the base model keeps the input-length rows the earlier sheet read.',
       },
-      ...free.map((name) => ({
-        item: `${name}, which the page prints as free`,
-        reason: 'The sheet carries no price of zero, so the model has no row.',
-      })),
       { item: 'Credit rate', reason: 'The page sells prepaid credit at model rates and states no unit conversion.' },
       {
         item: 'Weekly pool draw-down rates',

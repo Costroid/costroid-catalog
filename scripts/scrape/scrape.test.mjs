@@ -1038,23 +1038,21 @@ describe('parsers on hand-written pages', () => {
     assert.throws(() => parseCursor(listed), /Grok Build Token Rate exemption not found/);
   });
 
-  test('passes over a model the page prints as free, and names it', () => {
+  test('prices a model at zero only where the page prints the word free', () => {
     const FREE = '* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free';
     const listed = (line) => cursorPage.replace('### Older models', `${line}\n\n### Older models`);
     const read = (text) => cursorParser.parse({ 'cursor-pricing': handWritten(text) }, factoryFor(cursorParser.META));
     const { rows, omissions } = read(listed(FREE));
-    assert.deepEqual(rows, read(cursorPage).rows);
+    const ember = rows.filter(({ ModelId }) => ModelId === 'muse-ember-1.1');
     assert.deepEqual(
-      omissions.filter(({ item }) => item.includes('free')),
-      [
-        {
-          item: 'Muse Ember 1.1, which the page prints as free',
-          reason: 'The sheet carries no price of zero, so the model has no row.',
-        },
-      ],
+      ember.map(({ TokenClass, ListUnitPrice, Note }) => [TokenClass, ListUnitPrice, Note]),
+      ['input_uncached', 'cache_read', 'output'].map((name) => [name, '0', 'The page prints this price as "free".']),
     );
-    const half = FREE.replace('output free', 'output $1/M');
-    assert.throws(() => read(listed(half)), /unread price line "\* Muse Ember 1\.1/);
+    assert.deepEqual(omissions, read(cursorPage).omissions);
+    const half = read(listed(FREE.replace('output free', 'output $1/M'))).rows;
+    assert.equal(handRow(half, 'cursor:muse-ember-1.1:global:standard:all:output').ListUnitPrice, '1');
+    for (const odd of ['output ', 'output 0', 'output $0', 'output Free*'])
+      assert.throws(() => read(listed(FREE.replace('output free', odd))), /unread price line "\* Muse Ember 1\.1/);
     assert.throws(() => read(`${cursorPage}\n### New list\n\n${FREE}\n`), /under the unknown heading "New list"/);
   });
 
@@ -2898,7 +2896,8 @@ describe('every sheet', needsPages, () => {
           assert.ok(text.includes(`$${standard.ListUnitPrice}`), standard.SkuPriceId);
           const product = multiplyDecimals(standard.ListUnitPrice, statedAsMultiple(row));
           assert.equal(compareDecimals(row.ListUnitPrice, product), 0, row.SkuPriceId);
-        } else assert.ok(text.includes(`$${row.ListUnitPrice}`), `${row.SkuPriceId} ${row.ListUnitPrice}`);
+        } else if (row.ListUnitPrice === '0') assert.match(text, /\bfree\b/i, row.SkuPriceId);
+        else assert.ok(text.includes(`$${row.ListUnitPrice}`), `${row.SkuPriceId} ${row.ListUnitPrice}`);
       }
     }
   });

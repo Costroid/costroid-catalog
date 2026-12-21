@@ -39,6 +39,10 @@ node scripts/validate.mjs
 
 It checks every sheet against the schema and prints one line per sheet with its row count.
 
+## A price of zero
+
+A unit price is 0 only where the provider's page prints the price as free, and the row's `Note` quotes the page. An empty cell or a dash is no price, and the sheet has no row for it.
+
 ## Fallback
 
 Each sheet's fallback row prices a model the sheet does not name, and is the highest price a lookup can reach for its token class: the highest unit price of the sheet, or, where a fast tier lists no price for a cache class, that tier's input price times the prompt cache multiplier for the class (a multiplier that names the model before one that names none), whichever is higher; a regional multiplier applies on top.

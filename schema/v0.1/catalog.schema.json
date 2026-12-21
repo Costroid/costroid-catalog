@@ -140,8 +140,17 @@
         "PricingUnit": { "enum": ["1000000 Tokens", "1000000 Token-Hours"] },
         "PricingCurrency": { "const": "USD" },
         "TokenClass": { "$ref": "#/$defs/tokenClass" },
-        "ListUnitPrice": { "$ref": "#/$defs/positiveDecimal" },
+        "ListUnitPrice": {
+          "description": "A decimal string above zero, or 0 where the page prints the price as free. The Note then quotes the page.",
+          "anyOf": [{ "$ref": "#/$defs/positiveDecimal" }, { "const": "0" }]
+        },
         "Note": { "type": "string" }
+      },
+      "not": {
+        "properties": {
+          "ListUnitPrice": { "const": "0" },
+          "Note": { "not": { "pattern": "\"[^\"]*free[^\"]*\"" } }
+        }
       }
     },
     "multiplier": {
