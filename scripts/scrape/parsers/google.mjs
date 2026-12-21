@@ -48,7 +48,7 @@ export function readPriceCell(cell) {
 }
 
 const plainHeading = (heading) =>
-  stripMarkup(heading.replace(/\{%.*?%\}/g, ''))
+  stripMarkup(heading.replace(/\{#[^}]*\}/g, ''))
     .replace(/[^\x20-\x7E]/g, '')
     .trim();
 
@@ -59,9 +59,18 @@ const idsOf = (body) => {
   return [...run[0].matchAll(/`([a-z0-9.-]+)`/g)].map((match) => match[1]);
 };
 
-const DEPRECATED = /\{% callout type="caution" %\}(?:(?!\{% \/callout %\})[\s\S])*\bdeprecated\b/;
+// A callout is a run of "> " lines that opens with its kind in bold: "> **Warning:** Gemini 2.5 Pro is ...".
+function calloutsOf(body) {
+  return (body.match(/^>.*(?:\n>.*)*/gm) ?? []).map((block) => {
+    const words = block.replace(/^> ?/gm, '').replace(/\s+/g, ' ').trim();
+    const [, kind = null, text] = /^(?:\*\*(\w+):\*\* ?)?(.*)$/.exec(words);
+    return { kind, text };
+  });
+}
 
-const CAUTION = /\{% callout type="caution" %\}((?:(?!\{% \/callout %\})[\s\S])*)\{% \/callout %\}/g;
+const isDeprecated = (body) =>
+  calloutsOf(body).some(({ kind, text }) => kind === 'Warning' && /\bdeprecated\b/.test(text));
+
 const ID = '([a-z0-9.-]+)';
 const LINK = '\\[[^\\]]*\\]\\([^)]*\\)';
 const BILLED_AT = `\\[[^\\]]*\\]\\(/docs/pricing#${ID}\\)\\.`;
@@ -102,12 +111,11 @@ function readRoute(words, body, ModelName) {
   return { sentence, date: studioDate, from, to, billedAs };
 }
 
-// A caution callout can say that requests to a model id route to another model and bill at its rates from a date,
+// A callout can say that requests to a model id route to another model and bill at its rates from a date,
 // and that a tier does not pass through the route. Every sentence of a callout that routes is read, or the build stops.
 function reroutesIn(body, ids, ModelName) {
   const routes = [];
-  for (const [, callout] of body.matchAll(CAUTION)) {
-    const words = callout.replace(/\s+/g, ' ').trim();
+  for (const { text: words } of calloutsOf(body)) {
     if (!/\broute\b/.test(words)) continue;
     const route = readRoute(words, body, ModelName);
     if (!route) throw new Error(`google: unread reroute under ${ModelName}: ${JSON.stringify(words)}`);
@@ -198,29 +206,11 @@ function reroute(rows, routes, pricing, factory) {
   return result;
 }
 
-const cellText = (lines) =>
-  lines
-    .join(' ')
-    .replace(/\{% sup %\}.*?\{% \/sup %\}/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-// A Markdoc table: "* " opens a cell, a line of "---" closes a row, and any other line continues the cell.
-function markdocTable(source) {
-  const rows = source
-    .split(/^\s*---\s*$/m)
-    .map((block) => {
-      const cells = [];
-      for (const line of block.split('\n').filter((candidate) => candidate.trim() !== '')) {
-        const opened = /^\s*\* (.*)$/.exec(line);
-        if (opened) cells.push([opened[1]]);
-        else if (cells.length > 0) cells.at(-1).push(line.trim());
-        else throw new Error(`google: text before the first cell: ${JSON.stringify(line.trim())}`);
-      }
-      return cells.map(cellText);
-    })
-    .filter((cells) => cells.length > 0);
-  const [header, ...body] = rows;
+// The page prints each table as HTML, one cell over several lines.
+function htmlTable(source) {
+  const [header, ...body] = [...source.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(([, row]) =>
+    [...row.matchAll(/<t[hd]>([\s\S]*?)<\/t[hd]>/g)].map(([, cell]) => cell.replace(/\s+/g, ' ').trim()),
+  );
   for (const cells of body) {
     if (cells.length !== header.length)
       throw new Error(`google: a row of ${cells.length} cells under ${header.length} columns: ${cells[0]}`);
@@ -228,15 +218,18 @@ function markdocTable(source) {
   return { header, rows: body.map((cells) => Object.fromEntries(header.map((name, at) => [name, cells[at]]))) };
 }
 
-// Each tier is a tab holding one table.
+// Each table stands under a line holding its tier's name alone. A callout can stand between the two.
 function tierTables(body) {
-  const tabs = [...body.matchAll(/\{% tab title="([^"]+)" %\}([\s\S]*?)\{% \/tab %\}/g)];
-  if (tabs.length === 0) throw new Error(`google: no tier tabs in ${body.slice(0, 80)}`);
-  return tabs.map(([, tierName, tab]) => {
-    const table = /\{% table %\}([\s\S]*?)\{% \/table %\}/.exec(tab);
-    if (!table) throw new Error(`google: no table in the ${tierName} tab`);
-    return { tierName, table: markdocTable(table[1]) };
-  });
+  const parts = body.split(/<table>([\s\S]*?)<\/table>/);
+  const tables = [];
+  for (let at = 1; at < parts.length; at += 2) {
+    const names = parts[at - 1].match(/^[A-Z][a-z]+$/gm) ?? [];
+    if (names.length !== 1)
+      throw new Error(`google: a table under ${names.length} tier names in ${body.trim().slice(0, 80)}`);
+    tables.push({ tierName: names[0], table: htmlTable(parts[at]) });
+  }
+  if (tables.length === 0) throw new Error(`google: no table in ${body.trim().slice(0, 80)}`);
+  return tables;
 }
 
 const paidColumn = ({ header }) => {
@@ -244,6 +237,23 @@ const paidColumn = ({ header }) => {
   if (!column) throw new Error(`google: no paid column in ${header.join(' | ')}`);
   return column;
 };
+
+const CACHE_WRITES =
+  /Starting ([A-Z][a-z]+ \d{1,2}, \d{4}), cache writes on all Gemini 4 models cost ([\d.]+)x your service tier's base input rate\./;
+
+// The page dates a price for cache writes that no table prints yet.
+function cacheWriteOmission(text) {
+  const notice = calloutsOf(text).find((callout) => /\bcache writes\b.*\bcost\b/.test(callout.text));
+  if (!notice) return [];
+  const stated = CACHE_WRITES.exec(notice.text);
+  if (!stated) throw new Error(`google: unread cache write terms ${JSON.stringify(notice.text)}`);
+  return [
+    {
+      item: `Cache writes on Gemini 4 models at ${stated[2]} times the input price from ${isoDate(stated[1])}`,
+      reason: 'The notice does not list the models it covers, and no table prints the price.',
+    },
+  ];
+}
 
 export function parse(pages, factory) {
   const pricing = pages['google-pricing'];
@@ -260,7 +270,7 @@ export function parse(pages, factory) {
     }
     const ids = idsOf(body);
     const ModelName = plainHeading(heading);
-    const ModelStatus = DEPRECATED.test(body) ? 'deprecated' : /Preview/.test(heading) ? 'preview' : 'unstated';
+    const ModelStatus = isDeprecated(body) ? 'deprecated' : /Preview/.test(heading) ? 'preview' : 'unstated';
     routes.push(...reroutesIn(body, ids, ModelName));
     for (const { tierName, table } of tierTables(body)) {
       const ServiceTier = TIERS[tierName];
@@ -322,6 +332,7 @@ export function parse(pages, factory) {
         item: 'cache_write_5m and cache_write_1h',
         reason: 'The page publishes a context caching read price and an hourly storage price, no write price.',
       },
+      ...cacheWriteOmission(pricing.text),
       {
         item: 'Grounding, Maps and other tool prices',
         reason: 'On the page with per-generation free allowances. Not modelled in schema 0.1.',

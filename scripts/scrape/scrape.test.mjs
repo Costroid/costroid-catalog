@@ -105,11 +105,14 @@ const CONTEXT_HEADER = [
   `|${' --- |'.repeat(11)}`,
 ];
 
+const UPLIFTS =
+  'Regional processing (data residency) adds 10% for models released on or after March 5, 2026. FedRAMP adds 10%.';
+
 // solPromotion and lawPromotion null leave the sentence out, as a page does once a promotion is gone.
 function openaiPage({
   solPromotion = 'until November 30, 2026',
   lawPromotion = 'GPT-6 Astra for Law promotional pricing is available at least through December 31, 2026.',
-  fedramp = 'FedRAMP endpoints are also charged a 10% uplift.',
+  uplifts = UPLIFTS,
   flagship = [],
   specialized = [],
   beforeTools = [],
@@ -130,7 +133,7 @@ function openaiPage({
     '| gpt-6-astra | $10.00 | $20.00 | $50.00 | $75.00 | $1.00 | $2.00 | $12.50 | $25.00 | $25.00 | $50.00 |',
     '',
     ...flagship,
-    'Short context: ≤272K input tokens. Long context: >272K input tokens.',
+    'For models and service tiers with **Long** rates, use **Short** for requests with up to 272,000 input tokens, including cached input. Above 272,000 input tokens, Long rates apply to all input and output tokens in that request.',
     '',
     ...(solPromotion === null ? [] : [`GPT-5.6 Sol’s promotional pricing is available ${solPromotion}.`, '']),
     'Specialized models',
@@ -157,12 +160,13 @@ function openaiPage({
     ...webSearch,
     '| File search | Tool call | $2.50 / 1k calls |',
     '',
-    'Regional processing (data residency) endpoints are charged a 10% uplift for models released on or after March 5, 2026, that are eligible for data residency.',
-    '',
-    fedramp,
+    uplifts,
     '',
   ].join('\n');
 }
+
+const FLOOR_NOTE =
+  'Promotional price, available at least through December 31, 2026. The page states no price after that day.';
 
 const parseOpenai = (text) =>
   openaiParser.parse(
@@ -175,28 +179,24 @@ const parseOpenai = (text) =>
 
 const handRow = (rows, id) => rows.find(({ SkuPriceId }) => SkuPriceId === id);
 
-const tab = (title, input, output) => [
-  `  {% tab title="${title}" %}`,
-  '  {% table %}',
-  '  * Feature',
-  '  * Free Tier',
-  '  * Paid Tier, per 1M tokens in USD{% sup %}*{% /sup %}',
+const htmlRow = (cells) => ['<tr>', ...cells.flatMap((cell) => ['<td>', '', ...cell, '', '</td>']), '</tr>'];
+
+const tier = (title, input, output) => [
+  title,
   '',
-  '  ---',
-  '',
-  '  * Input price',
-  '  * Not available',
-  ...input,
-  '',
-  '  ---',
-  '',
-  '  * Output price (including thinking tokens)',
-  '  * Not available',
-  ...output,
-  '  {% /table %}',
-  '  {% /tab %}',
+  '<table>',
+  '<thead>',
+  ...htmlRow([['Feature'], ['Free Tier'], ['Paid Tier, per 1M tokens in USD']]),
+  '</thead>',
+  '<tbody>',
+  ...htmlRow([['Input price'], ['Not available'], input]),
+  ...htmlRow([['Output price (including thinking tokens)'], ['Not available'], output]),
+  '</tbody>',
+  '</table>',
   '',
 ];
+
+const callout = (kind, lines) => [`> **${kind}:**`, '> ', ...lines.map((line) => `> ${line}`)];
 
 const parseGoogle = (text) =>
   googleParser.parse({ 'google-pricing': handWritten(text) }, factoryFor(googleParser.META)).rows;
@@ -330,65 +330,58 @@ const parseCopilot = (text) =>
   ).rows;
 
 const ROUTE_TO_FLASH = [
-  '  Gemini 2.5 Pro (`gemini-2.5-pro`) is',
-  '  [deprecated](/docs/deprecations#gemini-2.5-pro-models) and is no longer',
-  '  available to select in Google AI Studio. Effective December 1, 2026, all API',
-  '  requests to `gemini-2.5-pro` will automatically route to',
-  '  [Gemini 3.8 Flash (`gemini-3.8-flash`)](/docs/models/gemini-3.8-flash) and be',
-  '  billed at [Gemini 3.8 Flash rates](/docs/pricing#gemini-3.8-flash).',
+  'Gemini 2.5 Pro (`gemini-2.5-pro`) is',
+  '[deprecated](/docs/deprecations#gemini-2.5-pro-models) and is no longer',
+  'available to select in Google AI Studio. Effective December 1, 2026, all API',
+  'requests to `gemini-2.5-pro` will automatically route to',
+  '[Gemini 3.8 Flash (`gemini-3.8-flash`)](/docs/models/gemini-3.8-flash) and be',
+  'billed at [Gemini 3.8 Flash rates](/docs/pricing#gemini-3.8-flash).',
 ];
 
-function reroutePage(callout = ROUTE_TO_FLASH) {
+function reroutePage(notice = ROUTE_TO_FLASH) {
   return [
     '# Gemini Developer API pricing',
     '',
-    '## Gemini 3.8 Flash  {% id="gemini-3.8-flash" %}',
+    '## Gemini 3.8 Flash {#gemini-3.8-flash}',
     '',
     '*[`gemini-3.8-flash`](/docs/models/gemini-3.8-flash)*',
     '',
-    '{% tabs %}',
-    ...tab(
+    ...tier(
       'Standard',
-      ['  * $0.75 through December 31, 2026.', '  $1.50 starting January 1, 2027.'],
-      ['  * $3.75 through December 31, 2026.', '  $7.50 starting January 1, 2027.'],
+      ['$0.75 through December 31, 2026.', '$1.50 starting January 1, 2027.'],
+      ['$3.75 through December 31, 2026.', '$7.50 starting January 1, 2027.'],
     ),
-    ...tab('Contributor', ['  * $0.375'], ['  * $1.875']),
-    '{% /tabs %}',
+    ...tier('Contributor', ['$0.375'], ['$1.875']),
     '',
-    '## Gemini 2.5 Pro  {% id="gemini-2.5-pro" %}',
+    '## Gemini 2.5 Pro {#gemini-2.5-pro}',
     '',
     '*[`gemini-2.5-pro`](/docs/models/gemini-2.5-pro)*',
     '',
-    '{% callout type="caution" %}',
-    ...callout,
+    ...callout('Warning', notice),
     '',
-    '{% /callout %}',
-    '',
-    '{% tabs %}',
-    ...tab(
+    ...tier(
       'Standard',
-      ['  * $1.25, prompts <= 200k tokens', '  $2.50, prompts > 200k tokens'],
-      ['  * $10.00, prompts <= 200k tokens', '  $15.00, prompts > 200k'],
+      ['$1.25, prompts <= 200k tokens', '$2.50, prompts > 200k tokens'],
+      ['$10.00, prompts <= 200k tokens', '$15.00, prompts > 200k'],
     ),
-    '{% /tabs %}',
     '',
   ].join('\n');
 }
 
 const ARGON_NOTICE = [
-  '  Gemini 9 Argon (`gemini-9-argon`) is',
-  '  [deprecated](/docs/deprecations#gemini-9-models). Effective December 15, 2026,',
-  '  it will no longer be available to select in Google AI Studio. API requests to',
-  '  `gemini-9-argon` will automatically route to',
-  '  [Gemini 9 Carbon (`gemini-9-carbon`)](/docs/models/gemini-9-carbon) at',
-  '  [Gemini 9 Carbon rates](/docs/pricing#gemini-9-carbon). For faster responses and',
-  '  lower per-turn token spend, consider',
-  '  [Gemini 9 Neon (`gemini-9-neon`)](/docs/pricing#gemini-9-neon).',
+  'Gemini 9 Argon (`gemini-9-argon`) is',
+  '[deprecated](/docs/deprecations#gemini-9-models). Effective December 15, 2026,',
+  'it will no longer be available to select in Google AI Studio. API requests to',
+  '`gemini-9-argon` will automatically route to',
+  '[Gemini 9 Carbon (`gemini-9-carbon`)](/docs/models/gemini-9-carbon) at',
+  '[Gemini 9 Carbon rates](/docs/pricing#gemini-9-carbon). For faster responses and',
+  'lower per-turn token spend, consider',
+  '[Gemini 9 Neon (`gemini-9-neon`)](/docs/pricing#gemini-9-neon).',
 ];
 const ARGON_NOT_TRANSFERRED = [
   '',
-  '  [Contributor Tier](/docs/logs-policy#contributor-tier) eligibility is managed',
-  '  separately and does not transfer automatically through the redirect.',
+  '[Contributor Tier](/docs/logs-policy#contributor-tier) eligibility is managed',
+  'separately and does not transfer automatically through the redirect.',
 ];
 const ARGON_STARTING = [
   'Gemini 9 Argon is a deprecated reasoning model. Starting',
@@ -402,34 +395,26 @@ function argonPage({ notice = ARGON_NOTICE, notTransferred = true, starting = AR
   return [
     '# Gemini Developer API pricing',
     '',
-    '## Gemini 9 Carbon  {% id="gemini-9-carbon" %}',
+    '## Gemini 9 Carbon {#gemini-9-carbon}',
     '',
     '*[`gemini-9-carbon`](/docs/models/gemini-9-carbon)*',
     '',
-    '{% tabs %}',
-    ...tab('Standard', ['  * $6.00'], ['  * $30.00']),
-    ...tab('Batch', ['  * $3.00'], ['  * $15.00']),
-    ...tab('Contributor', ['  * $1.50'], ['  * $7.50']),
-    '{% /tabs %}',
+    ...tier('Standard', ['$6.00'], ['$30.00']),
+    ...tier('Batch', ['$3.00'], ['$15.00']),
+    ...tier('Contributor', ['$1.50'], ['$7.50']),
     '',
-    '## Gemini 9 Argon  {% id="gemini-9-argon" %}',
+    '## Gemini 9 Argon {#gemini-9-argon}',
     '',
     '*[`gemini-9-argon`](/docs/models/gemini-9-argon)*',
     '',
-    '{% callout type="caution" %}',
-    ...notice,
-    ...(notTransferred ? ARGON_NOT_TRANSFERRED : []),
-    '',
-    '{% /callout %}',
+    ...callout('Warning', [...notice, ...(notTransferred ? ARGON_NOT_TRANSFERRED : []), '']),
     '',
     ...starting,
     '',
-    '{% tabs %}',
-    ...tab('Standard', ['  * $4.00'], ['  * $20.00']),
-    ...tab('Batch', ['  * $2.00'], ['  * $10.00']),
-    ...tab('Priority', ['  * $7.20'], ['  * $36.00']),
-    ...tab('Contributor', ['  * $1.00'], ['  * $5.00']),
-    '{% /tabs %}',
+    ...tier('Standard', ['$4.00'], ['$20.00']),
+    ...tier('Batch', ['$2.00'], ['$10.00']),
+    ...tier('Priority', ['$7.20'], ['$36.00']),
+    ...tier('Contributor', ['$1.00'], ['$5.00']),
     '',
   ].join('\n');
 }
@@ -507,13 +492,22 @@ describe('parsers on hand-written pages', () => {
     assert.equal(sol.EffectiveEnd, '2026-12-01');
     assert.equal(sol.Note, 'Promotional price, available until November 30, 2026.');
     assert.equal(handRow(rows, 'openai:gpt-5.6-sol:global:standard:over-272000:output').EffectiveEnd, '2026-12-01');
-    const law = handRow(rows, 'openai:gpt-6-astra-law:global:standard:all:cache_read');
-    assert.equal(law.EffectiveEnd, '2027-01-01');
-    assert.equal(law.Note, 'Promotional price, available at least through December 31, 2026.');
     assert.equal(handRow(rows, 'openai:gpt-6-astra:global:standard:to-272000:input_uncached').EffectiveEnd, null);
-    const older = parseOpenai(openaiPage({ solPromotion: 'at least through November 21, 2026' }));
-    assert.equal(handRow(older, 'openai:gpt-5.6-sol:global:standard:to-272000:output').EffectiveEnd, '2026-11-22');
+    const through = parseOpenai(
+      openaiPage({
+        lawPromotion: 'For GPT-6 Astra for Law, promotional pricing is available through March 31, 2027.',
+      }),
+    );
+    const law = handRow(through, 'openai:gpt-6-astra-law:global:standard:all:cache_read');
+    assert.equal(law.EffectiveEnd, '2027-04-01');
+    assert.equal(law.Note, 'Promotional price, available through March 31, 2027.');
     assert.throws(() => parseOpenai(openaiPage({ solPromotion: 'for now' })), /unread promotion "GPT-5\.6 Sol’s/);
+  });
+
+  test('a promotion stated to hold at least through a day has no end, and its note says the page states none', () => {
+    const law = handRow(parseOpenai(openaiPage()), 'openai:gpt-6-astra-law:global:standard:all:cache_read');
+    assert.equal(law.EffectiveEnd, null);
+    assert.equal(law.Note, FLOOR_NOTE);
   });
 
   test('reads every model a promotion sentence names', () => {
@@ -534,8 +528,7 @@ describe('parsers on hand-written pages', () => {
       'openai:gpt-6.2-astra-law:global:standard:over-272000:input_uncached',
       'openai:gpt-6-rosalind:global:standard:to-272000:cache_write_12h',
     ]) {
-      assert.equal(handRow(rows, id).EffectiveEnd, '2027-01-01', id);
-      assert.equal(handRow(rows, id).Note, 'Promotional price, available at least through December 31, 2026.', id);
+      assert.equal(handRow(rows, id).Note, FLOOR_NOTE, id);
     }
     assert.equal(handRow(rows, 'openai:gpt-6.2-astra-law:global:standard:to-272000:output').ListUnitPrice, '40.00');
     assert.equal(handRow(rows, 'openai:gpt-6-rosalind:global:standard:to-272000:output').ModelStatus, 'limited');
@@ -565,13 +558,13 @@ describe('parsers on hand-written pages', () => {
     );
     const short = handRow(rows, 'openai:gpt-6.2-sol-healthcare:global:standard:to-272000:output');
     assert.equal(short.ListUnitPrice, '10.00');
-    assert.equal(short.EffectiveEnd, '2027-01-01');
+    assert.equal(short.Note, FLOOR_NOTE);
     assert.equal(short.ModelStatus, 'unstated');
     assert.equal(
       handRow(rows, 'openai:gpt-6.2-sol-healthcare:global:standard:over-272000:cache_write_12h').ListUnitPrice,
       '10.00',
     );
-    assert.equal(handRow(rows, 'openai:gpt-6-astra-law:global:standard:all:output').EffectiveEnd, '2027-01-01');
+    assert.equal(handRow(rows, 'openai:gpt-6-astra-law:global:standard:all:output').Note, FLOOR_NOTE);
     const unknown = specialized.map((line) =>
       line.replaceAll('Healthcare model configurations', 'Finance model configurations'),
     );
@@ -589,86 +582,92 @@ describe('parsers on hand-written pages', () => {
     assert.equal(sol.Note, undefined);
     assert.equal(handRow(rows, 'openai:gpt-6-astra-law:global:standard:all:output').EffectiveEnd, null);
     const lawOnly = parseOpenai(openaiPage({ solPromotion: null }));
-    assert.equal(handRow(lawOnly, 'openai:gpt-6-astra-law:global:standard:all:output').EffectiveEnd, '2027-01-01');
+    assert.equal(handRow(lawOnly, 'openai:gpt-6-astra-law:global:standard:all:output').Note, FLOOR_NOTE);
     assert.equal(handRow(lawOnly, 'openai:gpt-5.6-sol:global:standard:over-272000:output').EffectiveEnd, null);
   });
 
-  test('dates an Ultrafast promotion table and list table by the sentence that states them', () => {
-    const phases =
-      'For GPT-6 Astra, Ultrafast costs 3 times the Standard rate through February 28, 2027, and 6 times the Standard rate starting March 1, 2027 (Pacific time).';
-    const ultrafast = ({ sentence = phases, promotion = '$30.00' } = {}) => [
+  test('ends an Ultrafast promotion on its stated day and follows it with the stated multiple of Standard', () => {
+    const stated =
+      'Promotional Ultrafast pricing for GPT-6 Astra and Sol ends February 28, 2027 (Pacific time). Starting March 1, Ultrafast costs 6× the Standard rate for these models.';
+    const ultrafast = (sentence = stated) => [
+      ...CONTEXT_HEADER,
+      '| gpt-6-sol | $2.00 | $4.00 | $10.00 | $15.00 | $0.20 | $0.40 | - | - | - | - |',
+      '',
       'Ultrafast',
       '',
-      ...(sentence === null ? [] : [sentence, '']),
-      '### Ultrafast promotion pricing data',
+      '### Ultrafast pricing data',
       '',
       ...CONTEXT_HEADER,
-      `| gpt-6-astra | ${promotion} | $60.00 | $150.00 | $225.00 | $3.00 | $6.00 | - | - | - | - |`,
+      '| gpt-6-astra | $30.00 | $60.00 | $150.00 | $225.00 | $3.00 | $6.00 | - | - | - | - |',
+      '| gpt-6-sol | $6.00 | $12.00 | $30.00 | $45.00 | $0.60 | $1.20 | - | - | - | - |',
+      '| gpt-5.6-sol | $24.00 | $48.00 | $120.00 | $180.00 | $2.40 | $4.80 | - | - | - | - |',
       '',
-      '### Ultrafast list pricing data',
-      '',
-      ...CONTEXT_HEADER,
-      '| gpt-6-astra | $60.00 | $120.00 | $300.00 | $450.00 | $6.00 | $12.00 | - | - | - | - |',
+      sentence,
       '',
     ];
-    const rows = parseOpenai(openaiPage({ flagship: ultrafast() }));
+    const read = (sentence) => parseOpenai(openaiPage({ flagship: ultrafast(sentence), solPromotion: null }));
+    const rows = read();
     const promotional = handRow(rows, 'openai:gpt-6-astra:global:ultrafast:to-272000:input_uncached');
     assert.equal(promotional.ListUnitPrice, '30.00');
     assert.equal(promotional.EffectiveEnd, '2027-03-01');
-    assert.equal(
-      promotional.Note,
-      'Ultrafast promotional price, 3 times the Standard rate through February 28, 2027 (Pacific time).',
-    );
+    assert.equal(promotional.Note, 'Ultrafast promotional price, available through February 28, 2027 (Pacific time).');
     const list = handRow(rows, 'openai:gpt-6-astra:global:ultrafast:to-272000:input_uncached:from-2027-03-01');
     assert.equal(list.ListUnitPrice, '60.00');
-    assert.equal(list.EffectiveStart, '2027-03-01');
     assert.equal(list.EffectiveEnd, null);
-    const ask = (date) =>
-      rateOn(rows, { model: 'gpt-6-astra', tier: 'ultrafast', tokenClass: 'output', date, inputTokens: 300000 });
-    assert.equal(ask('2027-02-28').ListUnitPrice, '225.00');
-    assert.equal(ask('2027-03-01').ListUnitPrice, '450.00');
+    assert.equal(list.Note, 'Ultrafast list price, 6 times the Standard rate starting March 1, 2027 (Pacific time).');
+    const ask = (model, date) =>
+      rateOn(rows, { model, tier: 'ultrafast', tokenClass: 'output', date, inputTokens: 300000 }).ListUnitPrice;
+    assert.equal(ask('gpt-6-astra', '2027-02-28'), '225.00');
+    assert.equal(ask('gpt-6-astra', '2027-03-01'), '450.00');
+    assert.equal(ask('gpt-6-sol', '2027-02-28'), '45.00');
+    assert.equal(ask('gpt-6-sol', '2027-03-01'), '90.00');
+    assert.equal(ask('gpt-5.6-sol', '2027-03-01'), '180.00');
+    assert.throws(() => read(stated.replace('March 1,', 'March 8,')), /a gap in the Ultrafast prices/);
     assert.throws(
-      () => parseOpenai(openaiPage({ flagship: ultrafast({ promotion: '$31.00' }) })),
-      /ultrafast:to-272000:input_uncached is not 3 times its Standard price/,
+      () => read(stated.replace('Astra and Sol', 'Astra and Nova')),
+      /ultrafast gpt-6-nova, which no table/,
     );
     assert.throws(
-      () =>
-        parseOpenai(openaiPage({ flagship: ultrafast({ sentence: phases.replace('GPT-6 Astra', 'GPT-6.1 Sol') }) })),
-      /the Ultrafast promotion table lists gpt-6-astra, which its sentence does not name/,
+      () => read('Promotional Ultrafast pricing for GPT-6 Astra ends soon.'),
+      /unread tier promotion "Promotional Ultrafast/,
     );
-    assert.throws(
-      () => parseOpenai(openaiPage({ flagship: ultrafast({ sentence: null }) })),
-      /no sentence dates the Ultrafast promotion table/,
+  });
+
+  test('a promotion of the healthcare configurations listed covers every model of that category', () => {
+    const rows = parseOpenai(
+      openaiPage({
+        specialized: [
+          '| <a id="healthcare-model-configurations"></a>Healthcare model configurations | gpt-6-luna-healthcare (short context) | $0.10 | $0.50 | $0.01 | - | - |',
+          '| Healthcare model configurations | gpt-6-sol-healthcare (long context) | $4.00 | $15.00 | $0.20 | - | - |',
+        ],
+        lawPromotion:
+          'For GPT-6 Astra for Law, and the Healthcare model configurations listed here, promotional pricing is available at least through December 31, 2026.',
+      }),
     );
-    assert.throws(
-      () =>
-        parseOpenai(
-          openaiPage({
-            flagship: ultrafast({ sentence: 'For GPT-6 Astra, Ultrafast costs 3 times the Standard rate.' }),
-          }),
-        ),
-      /unread price phases/,
-    );
+    for (const id of [
+      'openai:gpt-6-astra-law:global:standard:all:output',
+      'openai:gpt-6-luna-healthcare:global:standard:to-272000:output',
+      'openai:gpt-6-sol-healthcare:global:standard:over-272000:output',
+    ])
+      assert.equal(handRow(rows, id).Note, FLOOR_NOTE, id);
   });
 
   test('names the Private Inference uplift among the omissions and stops on terms it cannot read', () => {
     const omissionsOf = (privateInference) =>
       openaiParser.parse(
         {
-          'openai-pricing': handWritten(
-            openaiPage({ fedramp: `FedRAMP endpoints are also charged a 10% uplift.\n\n${privateInference}` }),
-          ),
+          'openai-pricing': handWritten(openaiPage({ uplifts: `${UPLIFTS} ${privateInference}` })),
           'openai-reasoning': handWritten('Reasoning tokens are billed as [output tokens](/docs/pricing).'),
         },
         factoryFor(openaiParser.META),
       ).omissions;
     const stated =
-      'Requests processed with Private Inference incur a 40% uplift on the model’s standard token rates. For access, contact your OpenAI account team.';
+      '[Private Inference](https://example.com/) (alpha) adds 40% to standard token rates and uses confidential computing.';
     assert.deepEqual(
       omissionsOf(stated).find(({ item }) => item.startsWith('Private Inference')),
       {
         item: 'Private Inference uplift of 40% on standard token rates',
-        reason: 'Access is through the OpenAI account team. Not modelled in schema 0.1.',
+        reason: 'The page marks it alpha. Not modelled in schema 0.1.',
       },
     );
     assert.ok(!omissionsOf('').some(({ item }) => item.startsWith('Private Inference')));
@@ -678,57 +677,51 @@ describe('parsers on hand-written pages', () => {
     );
   });
 
-  test('reads both FedRAMP wordings', () => {
-    const dated = parseOpenai(
-      openaiPage({ fedramp: 'Starting Nov 1, 2026, FedRAMP endpoints are also charged a 10% uplift.' }),
+  test('reads the data residency and FedRAMP uplifts, and the model whose premium does not add up', () => {
+    const of = (rows, key) => handRow(rows, `openai:multiplier:${key}`);
+    const plain = parseOpenai(openaiPage());
+    assert.equal(of(plain, 'data-residency').Multiplier, '1.1');
+    assert.equal(of(plain, 'fedramp').Multiplier, '1.1');
+    assert.equal(of(plain, 'fedramp').Condition, 'FedRAMP endpoints.');
+    const capped = parseOpenai(
+      openaiPage({ uplifts: `${UPLIFTS} For GPT\u20116.3 Astra, the total premium is 10% when both apply.` }),
     );
-    const fedramp = handRow(dated, 'openai:multiplier:fedramp');
-    assert.equal(fedramp.EffectiveStart, '2026-11-01');
-    assert.equal(fedramp.Multiplier, '1.1');
-    assert.equal(fedramp.RegionId, 'fedramp');
-    const undated = handRow(parseOpenai(openaiPage()), 'openai:multiplier:fedramp');
-    assert.equal(undated.EffectiveStart, SHEET_DATE);
-    assert.equal(undated.Multiplier, '1.1');
+    assert.equal(
+      of(capped, 'fedramp').Condition,
+      'FedRAMP endpoints. For GPT-6.3 Astra, the total premium is 10% when both apply.',
+    );
     assert.throws(
-      () => parseOpenai(openaiPage({ fedramp: 'FedRAMP endpoints are charged list prices.' })),
-      /FedRAMP uplift not found/,
+      () => parseOpenai(openaiPage({ uplifts: 'FedRAMP endpoints are charged list prices.' })),
+      /uplifts not found/,
     );
   });
 
-  test('reads a model from the Markdoc page', () => {
+  test('reads the prices of a model tier by tier', () => {
     const page = [
       '# Gemini Developer API pricing',
       '',
-      '## Gemini 9 Pro  {% id="gemini-9-pro" %}',
+      '## Gemini 9 Pro {#gemini-9-pro}',
       '',
-      '{% two-column-layout %}',
-      '  {% left-column class="center-vertically" %}',
       '  *[`gemini-9-pro`](/docs/models/gemini-9-pro) and',
       '    [`gemini-9-pro-customtools`](/docs/models/gemini-9-pro#customtools)*',
-      '  {% /left-column %}',
-      '{% /two-column-layout %}',
       '',
-      '{% tabs %}',
-      ...tab(
+      ...tier(
         'Standard',
-        ['  * $2.00, prompts <= 200k tokens    ', '  $4.00, prompts > 200k tokens'],
-        ['  * $12.00 through November 30, 2026.   ', '  $18.00 starting December 1, 2026.'],
+        ['$2.00, prompts <= 200k tokens    ', '$4.00, prompts > 200k tokens'],
+        ['$12.00 through November 30, 2026.   ', '$18.00 starting December 1, 2026.'],
       ),
-      ...tab('Batch', ['  * $1.00'], ['  * $6.00']),
-      '{% /tabs %}',
+      ...tier('Batch', ['$1.00'], ['$6.00']),
       '',
-      '## Gemini 2.5 Pro  {% id="gemini-2.5-pro" %}',
+      '## Gemini 2.5 Pro {#gemini-2.5-pro}',
       '',
       '*[`gemini-2.5-pro`](/docs/models/gemini-2.5-pro)*',
       '',
-      '{% callout type="caution" %}',
-      '  Gemini 2.5 Pro (`gemini-2.5-pro`) is',
-      '  [deprecated](/docs/deprecations#gemini-2.5-pro-models).',
-      '{% /callout %}',
+      ...callout('Warning', [
+        '  Gemini 2.5 Pro (`gemini-2.5-pro`) is',
+        '  [deprecated](/docs/deprecations#gemini-2.5-pro-models).',
+      ]),
       '',
-      '{% tabs %}',
-      ...tab('Standard', ['  * $1.25'], ['  * $10.00']),
-      '{% /tabs %}',
+      ...tier('Standard', ['$1.25'], ['$10.00']),
       '',
     ].join('\n');
     const rows = parseGoogle(page);
@@ -821,25 +814,17 @@ describe('parsers on hand-written pages', () => {
       [
         '# Gemini Developer API pricing',
         '',
-        `## ${heading}  {% id="genie-4" %}`,
+        `## ${heading} {#genie-4}`,
         '',
         '*[`genie-4`](/docs/models/genie-4)*',
         '',
-        '{% tabs %}',
-        ...tab(
-          'Standard',
-          ['  * $1.50 (text / reference image)'],
-          ['  * $9.00 (text)', '  $17.50 (video, audio included)'],
-        ),
-        '{% /tabs %}',
+        ...tier('Standard', ['$1.50 (text / reference image)'], ['$9.00 (text)', '$17.50 (video, audio included)']),
         '',
-        '## Gemini 9 Flash  {% id="gemini-9-flash" %}',
+        '## Gemini 9 Flash {#gemini-9-flash}',
         '',
         '*[`gemini-9-flash`](/docs/models/gemini-9-flash)*',
         '',
-        '{% tabs %}',
-        ...tab('Standard', ['  * $0.50'], ['  * $3.00']),
-        '{% /tabs %}',
+        ...tier('Standard', ['$0.50'], ['$3.00']),
         '',
       ].join('\n');
     const { rows, omissions } = googleParser.parse(
@@ -851,6 +836,37 @@ describe('parsers on hand-written pages', () => {
     assert.equal(omissions[0].item, 'Genie 4');
     assert.equal(omissions[0].reason, 'On the page, outside the text-token scope of the catalog.');
     assert.throws(() => parseGoogle(page('Gemini 9 World')), /unread qualifier "\(text \/ reference image\)"/);
+  });
+
+  test('each Gemini table is read under the one tier named above it', () => {
+    const page = reroutePage();
+    const note = '\n> **Note:**\n> \n> The tier is invite-only and gives you 50% off Standard\n> token rates.\n';
+    const noted = page.replace('Contributor\n', `Contributor\n${note}`);
+    assert.notEqual(noted, page);
+    assert.deepEqual(parseGoogle(noted), parseGoogle(page));
+    assert.throws(() => parseGoogle(page.replace('Contributor\n', '')), /a table under 0 tier names/);
+    assert.throws(() => parseGoogle(page.replace('Contributor\n', 'Turbo\n')), /unknown tier Turbo/);
+    assert.throws(() => parseGoogle(page.replaceAll('<table>', '')), /no table in/);
+  });
+
+  test('names the price the page dates for cache writes, and stops on terms it cannot read', () => {
+    const omissionsOf = (sentence) =>
+      googleParser
+        .parse(
+          { 'google-pricing': handWritten(`${callout('Warning', [sentence]).join('\n')}\n\n${reroutePage()}`) },
+          factoryFor(googleParser.META),
+        )
+        .omissions.filter(({ item }) => item.startsWith('Cache writes on'));
+    const stated =
+      "Starting January 12, 2027, cache writes on all Gemini 4 models cost 1.25x your service tier's base input rate.";
+    assert.deepEqual(omissionsOf(stated), [
+      {
+        item: 'Cache writes on Gemini 4 models at 1.25 times the input price from 2027-01-12',
+        reason: 'The notice does not list the models it covers, and no table prints the price.',
+      },
+    ]);
+    assert.deepEqual(omissionsOf('Prices can change.'), []);
+    assert.throws(() => omissionsOf('Soon, cache writes on every model will cost more.'), /unread cache write terms/);
   });
 
   test('a reroute the parser cannot read stops the build', () => {
@@ -1020,6 +1036,26 @@ describe('parsers on hand-written pages', () => {
     assert.throws(() => parseCursor(listed), /Grok Build Token Rate exemption not found/);
   });
 
+  test('passes over a model the page prints as free, and names it', () => {
+    const FREE = '* Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free';
+    const listed = (line) => cursorPage.replace('### Older models', `${line}\n\n### Older models`);
+    const read = (text) => cursorParser.parse({ 'cursor-pricing': handWritten(text) }, factoryFor(cursorParser.META));
+    const { rows, omissions } = read(listed(FREE));
+    assert.deepEqual(rows, read(cursorPage).rows);
+    assert.deepEqual(
+      omissions.filter(({ item }) => item.includes('free')),
+      [
+        {
+          item: 'Muse Ember 1.1, which the page prints as free',
+          reason: 'The sheet carries no price of zero, so the model has no row.',
+        },
+      ],
+    );
+    const half = FREE.replace('output free', 'output $1/M');
+    assert.throws(() => read(listed(half)), /unread price line "\* Muse Ember 1\.1/);
+    assert.throws(() => read(`${cursorPage}\n### New list\n\n${FREE}\n`), /under the unknown heading "New list"/);
+  });
+
   test('carries a 500k or 1M variant as a model of its own name', () => {
     const rows = parseCursor(cursorPage);
     const plain = handRow(rows, 'cursor:grok-4.7:global:standard:all:input_uncached');
@@ -1136,7 +1172,7 @@ describe('parsers on hand-written pages', () => {
     );
   });
 
-  test('reads the Images, GPT-Live and Realtime & Audio sections without pricing their tables', () => {
+  test('reads the Images, GPT-Live and GPT-Realtime sections without pricing their tables', () => {
     const section = (heading, row) => [
       heading,
       '',
@@ -1150,7 +1186,7 @@ describe('parsers on hand-written pages', () => {
     const beforeTools = [
       ...section('Images', '| Model | Input |'),
       ...section('GPT-Live', '| Model | Price per minute |'),
-      ...section('Realtime & Audio', '| Model | Input |'),
+      ...section('GPT-Realtime', '| Model | Input |'),
     ];
     const rows = parseOpenai(openaiPage({ beforeTools }));
     assert.ok(!rows.some(({ ModelId }) => ModelId === 'gpt-x'));
@@ -1283,7 +1319,6 @@ describe('parsers on hand-written pages', () => {
     const copilot = { Provider: 'github-copilot', rows: parseCopilot(copilotPage()) };
     assert.deepEqual(pricesEndingUnfollowed([openai, copilot]), [
       { provider: 'openai', model: 'gpt-5.6-sol', from: '2026-12-01' },
-      { provider: 'openai', model: 'gpt-6-astra-law', from: '2027-01-01' },
       { provider: 'github-copilot', model: 'gemini-4-argon', from: '2026-12-01' },
     ]);
     const google = { Provider: 'google', rows: parseGoogle(reroutePage()) };
@@ -1608,13 +1643,11 @@ describe('parsers on hand-written pages', () => {
       const THINKING = 'Output price (including thinking tokens)';
       const flash = (version, outputLabel = THINKING) =>
         [
-          `## Gemini ${version} Flash  {% id="gemini-${version}-flash" %}`,
+          `## Gemini ${version} Flash {#gemini-${version}-flash}`,
           '',
           `*[\`gemini-${version}-flash\`](/docs/models/gemini-${version}-flash)*`,
           '',
-          '{% tabs %}',
-          ...tab('Standard', ['  * $0.50'], ['  * $3.00']).map((line) => line.replace(THINKING, outputLabel)),
-          '{% /tabs %}',
+          ...tier('Standard', ['$0.50'], ['$3.00']).map((line) => line.replace(THINKING, outputLabel)),
           '',
           '',
         ].join('\n');
@@ -1905,6 +1938,14 @@ describe('the ending check', () => {
     const built = [{ Provider: 'openai', SheetDate: '2026-11-22', rows: [ending('2026-11-22')] }];
     assert.deepEqual(endingCheck(built, ON).lines, []);
     assert.deepEqual(modelsEndingWhole(built), [{ provider: 'openai', model: 'gpt-x', from: '2026-11-22' }]);
+  });
+
+  test('a price kept after its model left the page is left to the release report, not the ending check', () => {
+    const row = ending('2026-12-05');
+    assert.equal(endingCheck(sheetOf(row), ON).lines.length, 1);
+    const left = [{ Provider: 'openai', SheetDate: '2026-11-22', rows: [row] }];
+    assert.deepEqual(endingCheck(left, ON).lines, []);
+    assert.deepEqual(modelsEndingWhole(left), [{ provider: 'openai', model: 'gpt-x', from: '2026-12-05' }]);
   });
 
   test('the watch ending check fails on release 0.4.3 as of 2026-11-25 and passes on 0.4.4', () => {
@@ -2346,6 +2387,46 @@ describe('OpenAI sheet, read against the page by hand', needsPagesOf('openai'), 
   });
 });
 
+describe('the sheets of 0.4.8, read against the pages by hand', needsPagesOf('openai'), () => {
+  const FLOOR = 'at least through December 31, 2026. The page states no price after that day.';
+  const amounts = (provider, model, scope = {}) =>
+    ['input_uncached', 'cache_read', 'output'].map(
+      (tokenClass) => priceOf(provider, model, tokenClass, scope)?.ListUnitPrice,
+    );
+
+  test('prices the models the pages added', () => {
+    const short = { ContextTierMaxInputTokens: 272000 };
+    const long = { ContextTierMinInputTokens: 272000 };
+    assert.deepEqual(amounts('openai', 'gpt-6.3-astra', short), ['8.00', '0.40', '40.00']);
+    assert.deepEqual(amounts('openai', 'gpt-6.3-astra', long), ['16.00', '0.80', '60.00']);
+    assert.deepEqual(amounts('github-copilot', 'gpt-6.3-astra', short), ['8.00', '0.40', '40.00']);
+    assert.deepEqual(amounts('google', 'gemini-helium'), ['1.50', '0.075', '7.50']);
+    assert.deepEqual(amounts('github-copilot', 'gemini-helium'), ['1.50', '0.075', '7.50']);
+    assert.deepEqual(amounts('cursor', 'claude-opus-5.6'), ['4', '0.2', '20']);
+    assert.deepEqual(amounts('cursor', 'claude-sonnet-5.6'), ['2', '0.1', '10']);
+  });
+
+  test('keeps the seven OpenAI prices whose promotion has only a first possible end', () => {
+    for (const model of [
+      'gpt-6-rosalind',
+      'gpt-6-astra-law',
+      'gpt-6.2-astra-law',
+      'gpt-6-astra-healthcare',
+      'gpt-6.1-sol-healthcare',
+      'gpt-6.2-astra-healthcare',
+      'gpt-6.2-sol-healthcare',
+    ]) {
+      const row = priceOf('openai', model, 'output', { ContextTierMaxInputTokens: 272000 });
+      assert.equal(row.EffectiveEnd, null, model);
+      assert.ok(row.Note.endsWith(FLOOR), model);
+    }
+    assert.equal(
+      priceOf('openai', 'gpt-6.3-astra-law', 'output', { ContextTierMaxInputTokens: 272000 }).EffectiveEnd,
+      '2027-04-01',
+    );
+  });
+});
+
 describe('Google sheet, read against the page by hand', needsPagesOf('google'), () => {
   test('a cell with two dated steps gives two ranges', () => {
     assert.deepEqual(googleParser.readPriceCell('$2.00 through November 30, 2026. $4.00 starting December 1, 2026.'), [
@@ -2415,10 +2496,9 @@ describe('Google sheet, read against the page by hand', needsPagesOf('google'), 
         `${notice} Contributor Tier eligibility is managed separately and does not transfer automatically through the redirect. The page names no price for the contributor tier from 2026-12-15.`,
       );
     }
-    assert.ok(
-      !sheet('google').rows.some(
-        ({ ModelId, ServiceTier }) => ModelId === 'gemini-4-carbon' && ServiceTier === 'contributor',
-      ),
+    assert.equal(
+      priceOf('google', 'gemini-4-carbon', 'output', { ServiceTier: 'contributor' }).EffectiveStart,
+      '2026-12-21',
     );
     assert.ok(
       !sheet('google').rows.some(
@@ -2690,6 +2770,9 @@ describe('every sheet', needsPages, () => {
     }
   });
 
+  // The page states the Ultrafast price that follows a promotion as a multiple of the Standard price it prints.
+  const statedAsMultiple = (row) => /^Ultrafast list price, (\d+) times the Standard rate/.exec(row.Note ?? '')?.[1];
+
   test('every price appears on the page its row cites', () => {
     const byHash = new Map(Object.values(pages).map((page) => [page.sha256, page.text]));
     const before = new Map(readRelease(PREVIOUS).flatMap(({ rows }) => rows.map((row) => [row.SkuPriceId, row])));
@@ -2713,7 +2796,15 @@ describe('every sheet', needsPages, () => {
             Object.fromEntries(Object.entries(read).filter(([field]) => field !== 'EffectiveEnd')),
           );
         else if (text === undefined) assert.deepEqual(row, read, `${row.SkuPriceId} is kept as read`);
-        else assert.ok(text.includes(`$${row.ListUnitPrice}`), `${row.SkuPriceId} ${row.ListUnitPrice}`);
+        else if (statedAsMultiple(row)) {
+          const standard = rows.find(
+            ({ SkuPriceId }) =>
+              SkuPriceId === row.SkuPriceId.replace(':ultrafast:', ':standard:').replace(/:from-[\d-]+$/, ''),
+          );
+          assert.ok(text.includes(`$${standard.ListUnitPrice}`), standard.SkuPriceId);
+          const product = multiplyDecimals(standard.ListUnitPrice, statedAsMultiple(row));
+          assert.equal(compareDecimals(row.ListUnitPrice, product), 0, row.SkuPriceId);
+        } else assert.ok(text.includes(`$${row.ListUnitPrice}`), `${row.SkuPriceId} ${row.ListUnitPrice}`);
       }
     }
   });
@@ -2758,11 +2849,11 @@ describe('the scrape job', needsEveryPage, () => {
   });
 
   test('a changed page shows in the diff with both figures', () => {
-    const moved = changed('anthropic-pricing', /(\| Claude Opus 5\.5 +\| )\$4 \/ MTok/, '$1$5 / MTok');
+    const moved = changed('openai-pricing', '| gpt-6.2-astra | $8.00 |', '| gpt-6.2-astra | $9.00 |');
     const built = buildSheets(moved).sheets;
     const diff = diffSheets(sheets, built);
-    const id = 'anthropic:claude-opus-5-5:global:standard:all:input_uncached';
-    const day = sheets[0].SheetDate;
+    const id = 'openai:gpt-6.2-astra:global:standard:to-272000:input_uncached';
+    const day = sheet('openai').SheetDate;
     const ending = diff.changed.find((entry) => entry.id === id);
     assert.deepEqual(
       ending.fields.find(({ field }) => field === 'EffectiveEnd'),
@@ -2770,9 +2861,9 @@ describe('the scrape job', needsEveryPage, () => {
     );
     assert.ok(!ending.fields.some(({ field }) => field === 'ListUnitPrice'));
     const rows = built.flatMap((sheet) => sheet.rows);
-    assert.equal(handRow(rows, id).ListUnitPrice, '4');
+    assert.equal(handRow(rows, id).ListUnitPrice, '8.00');
     const follower = diff.added.find(({ row }) => row.SkuPriceId === `${id}:from-${day}`);
-    assert.equal(follower.row.ListUnitPrice, '5');
+    assert.equal(follower.row.ListUnitPrice, '9.00');
     assert.match(
       renderDiff(diff, { version: '0.2.1', previous: CATALOG_VERSION }),
       new RegExp(`- \`${id}:from-${day}\``),

@@ -7,6 +7,8 @@ const COPILOT_SOL =
   "Copilot's page prints the rate of OpenAI's promotion, which OpenAI's page ended on November 30, 2026. The sheet keeps Copilot's figure.";
 const CURSOR_GEMINI_4 =
   "Cursor's page prints the rate Google's page states through November 30, 2026. The sheet keeps Cursor's figure.";
+const ROUNDED_OLDER = (price) =>
+  `OpenAI's page printed ${price} while it listed the model. OpenRouter lists the same figure rounded to two decimal places.`;
 const noted = (ids, note) => Object.fromEntries(ids.map((id) => [id, note]));
 const classes = (prefix, scopes, tokenClasses, suffix = '') =>
   scopes.flatMap((scope) => tokenClasses.map((tokenClass) => `${prefix}:${scope}:${tokenClass}${suffix}`));
@@ -15,6 +17,8 @@ const FROM_DECEMBER = ':from-2026-12-01';
 export const NOTES = {
   'openai:gpt-4.1-nano:global:standard:all:cache_read':
     'OpenAI prints $0.025. OpenRouter lists the same figure rounded to two decimal places.',
+  'openai:gpt-5-mini:global:standard:all:cache_read': ROUNDED_OLDER('$0.025'),
+  'openai:gpt-5-nano:global:standard:all:cache_read': ROUNDED_OLDER('$0.005'),
   'openai:gpt-5.4:global:batch:to-272000:cache_read':
     "OpenAI prints $0.13, and half of its standard cached price, $0.25, is $0.125. The sheet keeps the page's digits.",
   'openai:gpt-5.6-sol:global:standard:to-272000:input_uncached': SOL_UPLIFT,

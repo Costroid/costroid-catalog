@@ -1,4 +1,4 @@
-import { compareDecimals, multiplyDecimals } from '../lib/decimal.mjs';
+import { multiplyDecimals } from '../lib/decimal.mjs';
 import { dayAfter, isoDate, moneyOf, parseTables, requireMatch, stripMarkup } from '../lib/markdown.mjs';
 
 export const META = { sheet: 'openai', serviceProviderName: 'OpenAI' };
@@ -8,9 +8,11 @@ const SECTIONS = [
   'Flagship models',
   'Multimodal models',
   'Images',
+  'Audio',
   'GPT-Live',
-  'Realtime & Audio',
-  'Transcription',
+  'GPT-Realtime',
+  'Speech and transcription',
+  'Audio understanding',
   'Specialized models',
   'Tools',
   'Fine-tuning',
@@ -37,8 +39,7 @@ const CONTEXT_CLASSES = [
   ['12h write', 'cache_write_12h'],
 ];
 
-// A tier can print a promotion table and a list table, each priced over its own dates.
-const TIER_HEADING = /^(Standard|Batch|Flex|Fast|Ultrafast)(?: (promotion|list))?(?: pricing data)?$/;
+const TIER_HEADING = /^(Standard|Batch|Flex|Fast|Ultrafast)(?: pricing data)?$/;
 const TABLE_TITLE = /^(?:Grouped )?Pricing Table data$/;
 const SUBHEADINGS = new Set(['Speed']);
 const MARKDOWN_HEADING = /^#{1,6} (.+)$/;
@@ -60,9 +61,9 @@ function locate(lines, tableLine) {
   for (let index = tableLine - 1; index >= 0; index -= 1) {
     const heading = headingAt(lines, index);
     if (heading === null) continue;
-    const [, tierWord, phase = null] = TIER_HEADING.exec(heading) ?? [];
-    if (tierWord) nearest ??= { tierWord, tier: TIERS[tierWord], phase };
-    else if (SECTIONS.includes(heading)) return { section: heading, tier: 'standard', phase: null, ...nearest };
+    const [, tierWord] = TIER_HEADING.exec(heading) ?? [];
+    if (tierWord) nearest ??= TIERS[tierWord];
+    else if (SECTIONS.includes(heading)) return { section: heading, tier: nearest ?? 'standard' };
     else if (!TABLE_TITLE.test(heading) && !SUBHEADINGS.has(heading))
       throw new Error(`openai: unknown heading ${JSON.stringify(heading)} above the table at line ${tableLine + 1}`);
   }
@@ -72,15 +73,29 @@ function locate(lines, tableLine) {
 const DATE = '([A-Z][a-z]+ \\d{1,2}, \\d{4})';
 const MODEL_NAME = 'GPT-\\d+(?:\\.\\d+)? [A-Z][a-z]+(?: for [A-Z][a-z]+| [A-Z][a-z]+)?';
 const NAME_LIST = new RegExp(`^${MODEL_NAME}(?:, ${MODEL_NAME})*(?:,? and ${MODEL_NAME})?$`);
-const PROMOTION = new RegExp(`^(.+?)(?:’s)? promotional pricing is available (until|at least through) ${DATE}\\.$`);
-const PHASES = new RegExp(
-  `^For (.+), (\\w+) costs (\\d+) times the Standard rate through ${DATE}, and (\\d+) times the Standard rate starting ${DATE}( \\([A-Za-z ]+\\))?\\.$`,
+const PROMOTION_WORDS = '(until|at least through|through)';
+// "GPT-5.6 Sol’s promotional pricing is available until November 30, 2026." and "For GPT-6.3 Astra for Law,
+// promotional pricing is available through March 31, 2027."
+const PROMOTIONS = [
+  new RegExp(`^For (.+), promotional pricing is available ${PROMOTION_WORDS} ${DATE}\\.$`),
+  new RegExp(`^(.+?)(?:’s)? promotional pricing is available ${PROMOTION_WORDS} ${DATE}\\.$`),
+];
+const HEALTHCARE_LISTED = /,? and the Healthcare model configurations listed here$/;
+// "GPT-6.2 Astra and Sol" names a second model of the first one's version.
+const TIER_PROMOTION = new RegExp(
+  `^Promotional (\\w+) pricing for (GPT-[\\d.]+) ([A-Z][a-z]+(?:(?:, | and )[A-Z][a-z]+)*) ends ${DATE}( \\([A-Za-z ]+\\))?\\. ` +
+    'Starting ([A-Z][a-z]+ \\d{1,2}), (\\w+) costs (\\d+)× the Standard rate for these models\\.$',
 );
 
-const sentencesWith = (page, words) =>
+const linesWith = (page, words) =>
   page
-    .split(/\n|(?<=\.) +/)
-    .map((sentence) => sentence.trim())
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => words.test(line));
+
+const sentencesWith = (page, words) =>
+  linesWith(page, words)
+    .flatMap((line) => line.split(/(?<=\.) +/))
     .filter((sentence) => words.test(sentence));
 
 // "GPT-6 Astra for Law" is the page's name for gpt-6-astra-law, and "GPT-6.2 Sol Healthcare" for
@@ -92,115 +107,96 @@ function modelIds(names, sentence) {
     .map((name) => name.toLowerCase().replace(' for ', ' ').replaceAll(' ', '-'));
 }
 
-// "available until November 30, 2026" and "available at least through December 31, 2026" both close
-// the promotional rows after that day. Past it the page states no price, so the fallback applies.
+// "until November 30, 2026" and "through March 31, 2027" close the promotional rows after that day. Past it the
+// page states no price, so the fallback applies. "at least through December 31, 2026" states how long the price
+// holds for certain and no day it ends, so the row stays open and its note says so.
+function promotionOf(words, date) {
+  const stated = `Promotional price, available ${words} ${date}.`;
+  if (words === 'at least through') return { Note: `${stated} The page states no price after that day.` };
+  return { EffectiveEnd: dayAfter(isoDate(date)), Note: stated };
+}
+
 // No promotion is required: a model whose promotion the page no longer mentions is priced with no end
 // from the day the page was read, so a promotion ends on its stated day or on the day the page dropped it.
-function promotions(page) {
+function promotions(page, healthcareModels) {
   const found = new Map();
   for (const sentence of sentencesWith(page, /promotional/i)) {
-    const match = PROMOTION.exec(sentence);
+    if (/^Promotional \w+ pricing for /.test(sentence)) continue;
+    const match = PROMOTIONS.map((form) => form.exec(sentence)).find(Boolean);
     if (!match) throw new Error(`openai: unread promotion ${JSON.stringify(sentence)}`);
-    const [, names, words, date] = match;
-    for (const ModelId of modelIds(names, sentence)) {
+    const [, stated, words, date] = match;
+    const names = stated.replace(HEALTHCARE_LISTED, '');
+    const listed = names === stated ? [] : healthcareModels;
+    for (const ModelId of [...modelIds(names, sentence), ...listed]) {
       if (found.has(ModelId)) throw new Error(`openai: two promotions for ${ModelId}`);
-      found.set(ModelId, {
-        EffectiveEnd: dayAfter(isoDate(date)),
-        Note: `Promotional price, available ${words} ${date}.`,
+      found.set(ModelId, promotionOf(words, date));
+    }
+  }
+  return found;
+}
+
+// "Promotional Ultrafast pricing for GPT-6.2 Astra and Sol ends February 28, 2027 (Pacific time). Starting March 1,
+// Ultrafast costs 6× the Standard rate for these models." The tier's table prints the promotion, and the price that
+// follows it is that multiple of the model's Standard price.
+function tierPromotions(page) {
+  const found = new Map();
+  for (const line of linesWith(page, /^Promotional \w+ pricing for /)) {
+    const match = TIER_PROMOTION.exec(line);
+    if (!match || !TIERS[match[1]] || match[1] !== match[7])
+      throw new Error(`openai: unread tier promotion ${JSON.stringify(line)}`);
+    const [, tierWord, version, names, ends, zone = '', starting, , times] = match;
+    const start = dayAfter(isoDate(ends));
+    const starts = `${starting}, ${start.slice(0, 4)}`;
+    if (isoDate(starts) !== start) throw new Error(`openai: a gap in the ${tierWord} prices ${JSON.stringify(line)}`);
+    for (const name of names.split(/, | and /)) {
+      const key = `${TIERS[tierWord]} ${version.toLowerCase()}-${name.toLowerCase()}`;
+      if (found.has(key)) throw new Error(`openai: two promotions for ${key}`);
+      found.set(key, {
+        times,
+        promotion: { EffectiveEnd: start, Note: `${tierWord} promotional price, available through ${ends}${zone}.` },
+        list: {
+          EffectiveStart: start,
+          Note: `${tierWord} list price, ${times} times the Standard rate starting ${starts}${zone}.`,
+        },
       });
     }
   }
   return found;
 }
 
-// "For GPT-6.2 Astra and GPT-6.2 Sol, Ultrafast costs 3 times the Standard rate through February 28, 2027, and
-// 6 times the Standard rate starting March 1, 2027 (Pacific time)." dates that tier's promotion and list tables.
-function phases(page) {
-  const found = new Map();
-  for (const sentence of sentencesWith(page, /times the standard rate/i)) {
-    const match = PHASES.exec(sentence);
-    if (!match || !TIERS[match[2]]) throw new Error(`openai: unread price phases ${JSON.stringify(sentence)}`);
-    const [, names, tierWord, promotionTimes, through, listTimes, starting, zone = ''] = match;
-    if (found.has(tierWord)) throw new Error(`openai: two sentences date the ${tierWord} phases`);
-    found.set(tierWord, {
-      models: modelIds(names, sentence),
-      promotion: {
-        times: promotionTimes,
-        fields: {
-          EffectiveEnd: dayAfter(isoDate(through)),
-          Note: `${tierWord} promotional price, ${promotionTimes} times the Standard rate through ${through}${zone}.`,
-        },
-      },
-      list: {
-        times: listTimes,
-        fields: {
-          EffectiveStart: isoDate(starting),
-          Note: `${tierWord} list price, ${listTimes} times the Standard rate starting ${starting}${zone}.`,
-        },
-      },
-    });
-  }
-  return found;
-}
-
-// A phase table row is read only under the sentence that dates it, for a model that sentence names.
-function phaseOf(dated, { tierWord, phase }, ModelId) {
-  if (phase === null) return null;
-  const sentence = dated.get(tierWord);
-  if (!sentence) throw new Error(`openai: no sentence dates the ${tierWord} ${phase} table`);
-  if (!sentence.models.includes(ModelId))
-    throw new Error(`openai: the ${tierWord} ${phase} table lists ${ModelId}, which its sentence does not name`);
-  return { tierWord, phase, ...sentence[phase] };
-}
-
 const rateKey = (row) =>
   [row.ModelId, row.ContextTierMinInputTokens, row.ContextTierMaxInputTokens, row.TokenClass].join(' ');
 
-// Every model a phase sentence names has rows in both tables, and each is the stated multiple of its Standard price.
-function checkPhases(rows, dated, phased) {
-  const standard = new Map(rows.filter((row) => row.ServiceTier === 'standard').map((row) => [rateKey(row), row]));
-  for (const { row, times } of phased) {
-    const base = standard.get(rateKey(row));
-    if (!base || compareDecimals(multiplyDecimals(base.ListUnitPrice, times), row.ListUnitPrice) !== 0)
-      throw new Error(`openai: ${row.SkuPriceId} is not ${times} times its Standard price`);
-  }
-  const read = new Set(phased.map(({ tierWord, phase, row }) => `${tierWord} ${phase} ${row.ModelId}`));
-  for (const [tierWord, { models }] of dated) {
-    for (const ModelId of models) {
-      for (const phase of ['promotion', 'list']) {
-        if (!read.has(`${tierWord} ${phase} ${ModelId}`))
-          throw new Error(`openai: no ${tierWord} ${phase} price for ${ModelId}`);
-      }
-    }
-  }
+// The page prints at least two places after the point, and so do the prices computed from it.
+function inCents(price) {
+  const [whole, fraction = ''] = price.split('.');
+  return `${whole}.${fraction.padEnd(2, '0')}`;
 }
 
-const MONTHS = [
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
-];
-
-// The page has said "Starting Nov 1, 2026, FedRAMP endpoints are also charged" and, later, the same without the date.
-function fedramp(page) {
-  const [, month, day] = requireMatch(
-    page,
-    /(?:Starting ([A-Z][a-z]{2}) (\d{1,2}, \d{4}), )?FedRAMP endpoints are also charged a 10% uplift\./,
-    'FedRAMP uplift',
-  );
-  if (!month) return {};
-  const name = MONTHS.find((candidate) => candidate.startsWith(month));
-  if (!name) throw new Error(`openai: unreadable FedRAMP start month ${JSON.stringify(month)}`);
-  return { EffectiveStart: isoDate(`${name} ${day}`) };
+// The rows that follow a tier's promotion, one for each promotional row.
+function followingRows(rows, tierPromoted, priceRow) {
+  const standard = new Map(rows.filter((row) => row.ServiceTier === 'standard').map((row) => [rateKey(row), row]));
+  return [...tierPromoted].flatMap(([key, { times, list }]) => {
+    const promotional = rows.filter((row) => `${row.ServiceTier} ${row.ModelId}` === key);
+    if (promotional.length === 0) throw new Error(`openai: a promotion names ${key}, which no table prices`);
+    return promotional.map((row) => {
+      const base = standard.get(rateKey(row));
+      if (!base) throw new Error(`openai: ${row.SkuPriceId} has no Standard price to follow it`);
+      const { ModelId, ModelName, ModelStatus, ServiceTier, TokenClass } = row;
+      const { ContextTierMinInputTokens, ContextTierMaxInputTokens } = row;
+      return priceRow({
+        ModelId,
+        ModelName,
+        ModelStatus,
+        ServiceTier,
+        ContextTierMinInputTokens,
+        ContextTierMaxInputTokens,
+        TokenClass,
+        ListUnitPrice: inCents(multiplyDecimals(base.ListUnitPrice, times)),
+        ...list,
+      });
+    });
+  });
 }
 
 // A Category cell reads "Cyber — Trusted Access: [Daybreak](…)", sometimes after an anchor. Trusted access is limited access.
@@ -211,6 +207,16 @@ function categoryOf(cell) {
   if (!PRICED_CATEGORIES.has(name)) throw new Error(`openai: unknown category ${JSON.stringify(name)}`);
   return { ModelStatus: text.includes('Trusted Access') ? 'limited' : 'unstated' };
 }
+
+// The models of the rows the page files under its healthcare configurations.
+const healthcareModels = (tables) => [
+  ...new Set(
+    tables
+      .flatMap(({ rows }) => rows)
+      .filter(({ Category = '' }) => Category.endsWith('Healthcare model configurations'))
+      .map(({ Model }) => Model.replace(/ \(.*$/, '')),
+  ),
+];
 
 // A row of a table without context columns can name its context range after the model id.
 function modelRange(cell, threshold) {
@@ -228,31 +234,30 @@ export function parse(pages, factory) {
   const pricing = pages['openai-pricing'];
   const page = pricing.text;
   const lines = page.split('\n');
-  const threshold =
-    Number(
-      requireMatch(
-        page,
-        /Short context: ≤(\d+)K input tokens\. Long context: >\1K input tokens\./,
-        'context threshold',
-      )[1],
-    ) * 1000;
-  const promoted = promotions(page);
-  const dated = phases(page);
+  const threshold = Number(
+    requireMatch(
+      page,
+      /use \*\*Short\*\* for requests with up to ([\d,]+) input tokens, including cached input\. Above \1 input tokens, Long rates apply to all input and output tokens in that request\./,
+      'context threshold',
+    )[1].replaceAll(',', ''),
+  );
+  const tables = parseTables(page);
+  const promoted = promotions(page, healthcareModels(tables));
+  const tierPromoted = tierPromotions(page);
 
   const byId = new Map();
-  const phased = [];
-  const add = (fields, phase) => {
-    if (phase && promoted.has(fields.ModelId))
-      throw new Error(`openai: ${fields.ModelId} has a promotion and a ${phase.tierWord} ${phase.phase} price`);
-    const row = factory.price(pricing, { ...fields, ...(phase ? phase.fields : promoted.get(fields.ModelId)) });
+  const add = (fields) => {
+    const tierPromotion = tierPromoted.get(`${fields.ServiceTier} ${fields.ModelId}`);
+    if (tierPromotion && promoted.has(fields.ModelId))
+      throw new Error(`openai: ${fields.ModelId} has two promotions in the ${fields.ServiceTier} tier`);
+    const row = factory.price(pricing, { ...fields, ...(tierPromotion?.promotion ?? promoted.get(fields.ModelId)) });
     const seen = byId.get(row.SkuPriceId);
     if (seen && seen.ListUnitPrice !== row.ListUnitPrice) throw new Error(`openai: ${row.SkuPriceId} has two prices`);
     byId.set(row.SkuPriceId, row);
-    if (phase) phased.push({ ...phase, row });
   };
 
-  for (const table of parseTables(page)) {
-    const { section, tier, ...heading } = locate(lines, table.line);
+  for (const table of tables) {
+    const { section, tier } = locate(lines, table.line);
     if (!PRICED_SECTIONS.has(section)) continue;
     const isContextTable = table.header.includes('Short context input');
     for (const row of table.rows) {
@@ -261,22 +266,20 @@ export function parse(pages, factory) {
       if (isContextTable) {
         const ModelId = row.Model.replace(/ \(.*$/, '');
         const identity = { ModelId, ModelName: ModelId, ...category, ServiceTier: tier };
-        const phase = phaseOf(dated, heading, ModelId);
         for (const [column, TokenClass] of CONTEXT_CLASSES) {
           const short = moneyOf(row[`Short context ${column}`]);
           if (short !== null)
-            add({ ...identity, ContextTierMaxInputTokens: threshold, TokenClass, ListUnitPrice: short }, phase);
+            add({ ...identity, ContextTierMaxInputTokens: threshold, TokenClass, ListUnitPrice: short });
           const long = moneyOf(row[`Long context ${column}`]);
           if (long !== null)
-            add({ ...identity, ContextTierMinInputTokens: threshold, TokenClass, ListUnitPrice: long }, phase);
+            add({ ...identity, ContextTierMinInputTokens: threshold, TokenClass, ListUnitPrice: long });
         }
       } else {
         const { ModelId, ...range } = modelRange(row.Model, threshold);
         const identity = { ModelId, ModelName: ModelId, ...range, ...category, ServiceTier: tier };
-        const phase = phaseOf(dated, heading, ModelId);
         for (const [column, TokenClass] of COLUMN_CLASSES) {
           const price = row[column] === undefined ? null : moneyOf(row[column]);
-          if (price !== null) add({ ...identity, TokenClass, ListUnitPrice: price }, phase);
+          if (price !== null) add({ ...identity, TokenClass, ListUnitPrice: price });
         }
       }
     }
@@ -287,14 +290,14 @@ export function parse(pages, factory) {
     if (!rows.some((row) => row.ModelId === ModelId))
       throw new Error(`openai: a promotion names ${ModelId}, which no priced table lists`);
   }
-  checkPhases(rows, dated, phased);
+  rows.push(...followingRows(rows, tierPromoted, (fields) => factory.price(pricing, fields)));
 
   const residencyDate = requireMatch(
     page,
-    /Regional processing \(data residency\) endpoints are charged a 10% uplift for models released on or after ([A-Z][a-z]+ \d+, \d{4})/,
-    'data residency uplift',
+    /Regional processing \(data residency\) adds 10% for models released on or after ([A-Z][a-z]+ \d+, \d{4})\. FedRAMP adds 10%\./,
+    'data residency and FedRAMP uplifts',
   )[1];
-  const fedrampStart = fedramp(page);
+  const capped = /FedRAMP adds 10%\. (For .+?, the total premium is 10% when both apply\.)/.exec(page);
   rows.push(
     factory.multiplier(pricing, {
       key: 'data-residency',
@@ -308,14 +311,11 @@ export function parse(pages, factory) {
       ModifierKind: 'data_residency',
       RegionId: 'fedramp',
       Multiplier: '1.1',
-      ...fedrampStart,
-      Condition: 'FedRAMP endpoints.',
+      Condition: capped ? `FedRAMP endpoints. ${capped[1].replaceAll('\u2011', '-')}` : 'FedRAMP endpoints.',
     }),
   );
 
-  const toolRows = parseTables(page)
-    .flatMap((table) => table.rows)
-    .filter((row) => row.Tool);
+  const toolRows = tables.flatMap((table) => table.rows).filter((row) => row.Tool);
   const toolPrice = (details) => {
     const row = toolRows.find((candidate) => candidate.Details === details);
     return requireMatch(row?.Pricing ?? '', /^\$([\d.]+) \/ 1k calls/, details)[1];
@@ -348,11 +348,8 @@ export function parse(pages, factory) {
   requireMatch(reasoning.text, /billed as \[output\s+tokens\]/, 'reasoning billing');
   rows.push(factory.reasoning(reasoning, { key: 'reasoning-tokens' }));
 
-  // An uplift for requests the account team admits to Private Inference. Schema 0.1 has no modifier kind for it.
-  const privateInference =
-    /Requests processed with Private Inference incur an? (\d+)% uplift on the model.s standard token rates\./.exec(
-      page,
-    );
+  // Schema 0.1 has no modifier kind for it.
+  const privateInference = /\[Private Inference\]\([^)]*\) \(alpha\) adds (\d+)% to standard token rates\b/.exec(page);
   if (!privateInference && /Private Inference/.test(page)) throw new Error('openai: unread Private Inference terms');
 
   return {
@@ -383,7 +380,7 @@ export function parse(pages, factory) {
         ? [
             {
               item: `Private Inference uplift of ${privateInference[1]}% on standard token rates`,
-              reason: 'Access is through the OpenAI account team. Not modelled in schema 0.1.',
+              reason: 'The page marks it alpha. Not modelled in schema 0.1.',
             },
           ]
         : []),

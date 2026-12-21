@@ -10,7 +10,8 @@ name: watch
 # ending: reads the newest release alone and fails when one of its prices ends within 14 days with no
 # later price, so a model that will fall to the fallback is named before its day. Each line names the
 # model, the day and the days left. A lapse the page itself states keeps this check red until a release
-# dated on or after that day carries it.
+# dated on or after that day carries it. A model its page no longer lists is left to the release report,
+# because no reading of the page can give it a later price.
 #
 # issue: runs only when a check failed. It opens one issue titled "The daily watch is failing", or updates
 # the one that is open, with the newest failed run, the day the failure began, and what each failed check
