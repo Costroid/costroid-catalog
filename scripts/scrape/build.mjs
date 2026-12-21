@@ -5,6 +5,7 @@ import { renderDiff } from './lib/diff.mjs';
 import {
   buildEachSheet,
   buildSheets,
+  carriedFrom,
   CATALOG_VERSION,
   compareVersions,
   ENDING_WINDOW_DAYS,
@@ -14,8 +15,10 @@ import {
   modelsEndingWhole,
   priceEndings,
   pricesEndingUnfollowed,
+  PROVIDERS,
   readRelease,
   readSources,
+  refreshing,
   releaseBefore,
   releaseDiff,
   renderSheet,
@@ -28,7 +31,10 @@ import {
 } from './lib/sheets.mjs';
 
 const USAGE = `usage:
-  build.mjs --version <x.y.z> [--pages <dir>]   write a new release from the saved pages
+  build.mjs --version <x.y.z> [--pages <dir>] [--only <provider>,<provider>]
+                                                write a new release from the saved pages. With --only, read the pages
+                                                of the providers it names, and carry every other sheet from the newest
+                                                release, under its own date
   build.mjs --check --version <x.y.z>           rebuild a release from the pages it cites; exit 1 if a sheet differs
   build.mjs --diff [--pages <dir>]              compare the saved pages with the newest release; exit 1 on a page
                                                 no parser reads or on any row change
@@ -61,6 +67,22 @@ function renderLeftThePage(leftThePage, previous) {
     `Each row below stays as ${previous} read it, with that page as its source: the page no longer lists its model or no longer states its terms, or its price ended by this sheet's date.`,
     '',
     ...leftThePage.map(({ row }) => `- \`${row.SkuPriceId}\``),
+    '',
+  ].join('\n');
+}
+
+function renderCarried(sheets, pages) {
+  const carried = sheets.filter(({ Provider }) => carriedFrom(Provider, pages));
+  if (carried.length === 0) return '';
+  return [
+    '',
+    '## Carried, not read again',
+    '',
+    'The pages of these providers were not read for this release. Each sheet is the earlier one, row for row and under the day its pages were read.',
+    '',
+    '| Sheet | Read for | On |',
+    '| ----- | -------- | -- |',
+    ...carried.map(({ Provider, SheetDate }) => `| ${Provider} | ${carriedFrom(Provider, pages)} | ${SheetDate} |`),
     '',
   ].join('\n');
 }
@@ -141,18 +163,21 @@ function lapsingLead(models, sheetDate) {
 const renderReleaseDiff = (diff, labels) =>
   `${renderDiff(diff, labels)}${labels.previous ? renderLeftThePage(diff.leftThePage, labels.previous) : ''}`;
 
-function writeRelease(version, directory) {
+function writeRelease(version, directory, only) {
   if (existsSync(join(SHEETS, version)))
     throw new Error(`sheets/${version} exists. A published release never changes.`);
   if (compareVersions(version, CATALOG_VERSION) <= 0)
     throw new Error(`${version} is not newer than the newest release, ${CATALOG_VERSION}`);
-  const sources = readSources(directory);
+  const fetched = readSources(directory);
+  const sources = only ? refreshing(only, fetched, loadSources(CATALOG_VERSION), CATALOG_VERSION) : fetched;
+  const pages = loadPages(sources, directory);
   const previous = readRelease(CATALOG_VERSION);
-  const { sheets, omissions, ended } = buildSheets(loadPages(sources, directory), { version, previous });
+  const { sheets, omissions, ended } = buildSheets(pages, { version, previous });
   mkdirSync(join(SHEETS, version));
   for (const sheet of sheets) {
     writeFileSync(join(SHEETS, version, sheetFileName(sheet)), renderSheet(sheet));
-    console.log(`${sheetFileName(sheet)}: ${sheet.rows.length} rows`);
+    const from = carriedFrom(sheet.Provider, pages);
+    console.log(`${sheetFileName(sheet)}: ${sheet.rows.length} rows${from ? `, carried from ${from}` : ''}`);
   }
   const labels = {
     version,
@@ -163,6 +188,7 @@ function writeRelease(version, directory) {
     join(REPORTS, `${version}-diff.md`),
     [
       renderReleaseDiff(releaseDiff(previous, sheets), labels),
+      renderCarried(sheets, pages),
       renderEnded(ended, sheets[0].SheetDate),
       renderUnfollowed(pricesEndingUnfollowed(sheets)),
       renderEndings(priceEndings(sheets)),
@@ -234,6 +260,13 @@ function checkEnding(version, on) {
   return false;
 }
 
+function providersOf(text) {
+  const names = text.split(',');
+  const unknown = names.filter((name) => !PROVIDERS.includes(name));
+  if (unknown.length > 0) throw new Error(`--only takes ${PROVIDERS.join(', ')}, not ${unknown.join(', ')}`);
+  return names;
+}
+
 function dayOf(text) {
   const time = Date.parse(`${text}T00:00:00Z`);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(text) || Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== text)
@@ -251,10 +284,15 @@ try {
       diff: { type: 'boolean', default: false },
       ending: { type: 'boolean', default: false },
       on: { type: 'string' },
+      only: { type: 'string' },
     },
   }));
   if ([options.check, options.diff, options.ending].filter(Boolean).length > 1)
     throw new Error('--check, --diff and --ending are separate modes');
+  if (options.only !== undefined) {
+    if (options.check || options.diff || options.ending) throw new Error('--only goes with --version alone');
+    options.only = providersOf(options.only);
+  }
   if (options.ending) {
     options.version ??= CATALOG_VERSION;
     options.on = dayOf(options.on ?? new Date().toISOString().slice(0, 10));
@@ -270,7 +308,7 @@ try {
   if (options.diff) process.exit(diffNewest(directory) ? 0 : 1);
   if (options.ending) process.exit(checkEnding(options.version, options.on) ? 0 : 1);
   if (options.check) process.exit(checkRelease(options.version, directory) ? 0 : 1);
-  writeRelease(options.version, directory);
+  writeRelease(options.version, directory, options.only);
 } catch (error) {
   console.error(error.message);
   process.exit(1);

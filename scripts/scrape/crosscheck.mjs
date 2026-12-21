@@ -1,14 +1,16 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildCrosscheck } from './lib/crosscheck.mjs';
-import { buildSheets, CATALOG_VERSION, loadPages, loadSources, ROOT, TESTDATA } from './lib/sheets.mjs';
+import { buildSheets, carriedFrom, CATALOG_VERSION, loadPages, loadSources, ROOT, TESTDATA } from './lib/sheets.mjs';
 
 const sources = loadSources();
 const snapshot = (id) =>
   JSON.parse(readFileSync(join(TESTDATA, sources.find((source) => source.id === id).file), 'utf8'));
-const { sheets } = buildSheets(loadPages());
+const pages = loadPages();
+const { sheets } = buildSheets(pages);
 const { markdown, lite, router, resold } = buildCrosscheck({
-  sheets,
+  sheets: sheets.filter(({ Provider }) => !carriedFrom(Provider, pages)),
+  carried: sheets.filter(({ Provider }) => carriedFrom(Provider, pages)),
   litellm: snapshot('litellm-map'),
   openrouter: snapshot('openrouter-listing'),
   sources,

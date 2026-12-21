@@ -16,6 +16,7 @@ import {
   boundingFallback,
   buildEachSheet,
   buildSheets,
+  carriedFrom,
   CATALOG_VERSION,
   compareVersions,
   endingCheck,
@@ -24,7 +25,9 @@ import {
   modelsEndingWhole,
   priceEndings,
   pricesEndingUnfollowed,
+  PROVIDERS,
   readRelease,
+  refreshing,
   releaseBefore,
   releases,
   releaseDiff,
@@ -47,10 +50,19 @@ const saved = ({ file, sha256 }) =>
   createHash('sha256')
     .update(readFileSync(join(TESTDATA, file)))
     .digest('hex') === sha256;
-const pagesSaved = loadSources().every(saved);
+const newestSources = loadSources();
+const pagesSaved = newestSources.filter((source) => !source.carriedFrom).every(saved);
 const needsPages = {
   skip: pagesSaved ? false : `the pages ${CATALOG_VERSION} cites are not saved here: provider pages are not published`,
 };
+// A sheet the newest release carries was read against its page when the earlier release was built.
+const carriedPages = newestSources.filter((source) => source.carriedFrom).map(({ id }) => id);
+const needsPagesOf = (...providers) => {
+  const carried = PAGES.filter(({ id, provider }) => providers.includes(provider) && carriedPages.includes(id));
+  if (carried.length === 0) return needsPages;
+  return { skip: `${CATALOG_VERSION} carries ${[...new Set(carried.map(({ provider }) => provider))].join(', ')}` };
+};
+const needsEveryPage = needsPagesOf(...PROVIDERS);
 const pages = pagesSaved ? loadPages() : {};
 const { sheets } = pagesSaved ? buildSheets(pages) : { sheets: [] };
 const sheet = (provider) => sheets.find(({ Provider }) => Provider === provider);
@@ -1192,10 +1204,7 @@ describe('parsers on hand-written pages', () => {
     const rows = parseAnthropic(ranged('0.025x to 0.1x'));
     assert.equal(handRow(rows, 'anthropic:multiplier:prompt-cache-read').Multiplier, '0.1');
     assert.equal(handRow(rows, 'anthropic:multiplier:prompt-cache-read-claude-fable-5-2').Multiplier, '0.025');
-    assert.throws(
-      () => parseAnthropic(ranged('0.025x to 0.2x')),
-      /gives other models 0\.1x, the cache read row 0\.2x/,
-    );
+    assert.throws(() => parseAnthropic(ranged('0.025x to 0.2x')), /gives other models 0\.1x, the cache read row 0\.2x/);
     assert.throws(
       () => parseAnthropic(ranged('0.01x to 0.1x')),
       /the cache read row starts at 0\.01x, the cache hit table at 0\.025x/,
@@ -1815,6 +1824,16 @@ describe('the build script', () => {
     assert.match(missing.stderr, /not a release version: undefined/);
     assert.equal(run('--version', 'next').status, 2);
   });
+
+  test('takes --only with --version alone, and only a provider it knows', () => {
+    const unknown = run('--version', '9.9.9', '--only', 'anthropic,mistral');
+    assert.equal(unknown.status, 2);
+    assert.match(unknown.stderr, /--only takes anthropic, openai, google, github-copilot, cursor, not mistral/);
+    assert.equal(existsSync(join(ROOT, 'sheets', '9.9.9')), false);
+    const watch = run('--diff', '--only', 'anthropic');
+    assert.equal(watch.status, 2);
+    assert.match(watch.stderr, /--only goes with --version alone/);
+  });
 });
 
 describe('the ending check', () => {
@@ -2013,6 +2032,86 @@ describe('release 0.4.6 read as Costroid reads it', () => {
   });
 });
 
+describe('release 0.4.7 read as Costroid reads it', () => {
+  const anthropic = readRelease('0.4.7').find(({ Provider }) => Provider === 'anthropic');
+  const CLASSES = ['input_uncached', 'cache_write_5m', 'cache_write_1h', 'cache_read', 'output'];
+  const rates = (model, tier = 'standard', day = '2026-12-21') =>
+    CLASSES.map((tokenClass) => costroidRate(anthropic, { model, tokenClass, day, tier })?.ListUnitPrice);
+
+  test("prices Claude Opus 5.6 and Claude Sonnet 5.6 at the page's own rows, on days before the sheet too", () => {
+    for (const day of ['2026-12-18', '2026-12-21', '2027-01-01']) {
+      assert.deepEqual(rates('claude-opus-5-6', 'standard', day), ['4', '5', '8', '0.20', '20'], day);
+      assert.deepEqual(rates('claude-sonnet-5-6', 'standard', day), ['2', '2.50', '4', '0.10', '10'], day);
+    }
+    assert.deepEqual(rates('claude-opus-5-6', 'fast'), ['8', undefined, undefined, undefined, '40']);
+    assert.deepEqual(rates('claude-opus-5-6', 'batch'), ['2', undefined, undefined, undefined, '10']);
+    assert.deepEqual(rates('claude-sonnet-5-6', 'batch'), ['1', undefined, undefined, undefined, '5']);
+  });
+
+  test('moves no price of a model 0.4.6 names', () => {
+    const { changed, removed } = releaseDiff(readRelease('0.4.6'), readRelease('0.4.7'));
+    assert.deepEqual(
+      changed.map(({ id, fields }) => [id, fields.map(({ field }) => field)]),
+      [['anthropic:multiplier:data-residency-us', ['AppliesToModels']]],
+    );
+    // The page names Opus 5.6 beside Opus 5.5 in one row, and a multiplier is keyed by the first model it names.
+    const multiplier = (id) => anthropic.rows.find(({ SkuPriceId }) => SkuPriceId === id);
+    assert.deepEqual(
+      removed.map(({ row }) => row.SkuPriceId),
+      ['opus', 'sonnet'].map((family) => `anthropic:multiplier:prompt-cache-read-claude-${family}-5-5`),
+    );
+    for (const { row } of removed) {
+      const now = multiplier(row.SkuPriceId.replace(/5-5$/, '5-6'));
+      assert.equal(now.Multiplier, row.Multiplier);
+      assert.ok(row.AppliesToModels.every((model) => now.AppliesToModels.includes(model)));
+    }
+  });
+});
+
+describe('a release that reads some providers and carries the rest', () => {
+  const before = readRelease('0.4.6');
+  const fetched = PAGES.map(({ id, url, file }) => ({ id, url, file, retrievedAt: '2026-12-21T12:00:00Z' }));
+  const sources = refreshing(['openai'], fetched, loadSources('0.4.6'), '0.4.6');
+  const read = {
+    'openai-pricing': handWritten(openaiPage()),
+    'openai-reasoning': handWritten('Reasoning tokens are billed as [output tokens](/docs/pricing).'),
+  };
+  const pagesOf = (from) => Object.fromEntries(from.map((source) => [source.id, read[source.id] ?? source]));
+
+  test('carries each sheet it does not read, row for row and under its own date', () => {
+    const { sheets: built, omissions } = buildSheets(pagesOf(sources), { version: '9.9.9', previous: before });
+    for (const { rows, CatalogVersion, ...header } of built.filter(({ Provider }) => Provider !== 'openai')) {
+      const earlier = before.find(({ Provider }) => Provider === header.Provider);
+      assert.equal(CatalogVersion, '9.9.9');
+      assert.deepEqual({ ...header, rows, CatalogVersion: '0.4.6' }, earlier);
+      const said = omissions.filter(({ provider }) => provider === header.Provider);
+      assert.equal(said.length, 1);
+      assert.match(said[0].reason, /The sheet is the one of 0\.4\.6/);
+    }
+    const openai = built.find(({ Provider }) => Provider === 'openai');
+    assert.equal(openai.SheetDate, SHEET_DATE);
+  });
+
+  test('keeps the record of the reading a carried sheet came from, and names that release once carried again', () => {
+    const record = (from, id) => from.find((source) => source.id === id);
+    const earlier = record(loadSources('0.4.6'), 'google-pricing');
+    assert.deepEqual(record(sources, 'google-pricing'), { ...earlier, carriedFrom: '0.4.6' });
+    assert.deepEqual(record(sources, 'openai-pricing'), record(fetched, 'openai-pricing'));
+    const again = refreshing(['anthropic'], fetched, sources, '9.9.9');
+    assert.equal(record(again, 'google-pricing').carriedFrom, '0.4.6');
+    assert.equal(record(again, 'openai-pricing').carriedFrom, '9.9.9');
+  });
+
+  test('refuses a provider of which some pages are carried and some read', () => {
+    const { carriedFrom: _, ...reasoning } = loadSources('0.4.6').find(({ id }) => id === 'openai-reasoning');
+    const mixed = { ...pagesOf(sources), 'openai-reasoning': { ...reasoning, carriedFrom: '0.4.6' } };
+    assert.throws(
+      () => buildSheets(mixed, { version: '9.9.9', previous: before }),
+      /openai: some of its pages are carried and some are not/,
+    );
+  });
+});
+
 describe('markdown and decimals', () => {
   test('moneyOf keeps the published digits', () => {
     assert.equal(moneyOf('$12.50 / MTok'), '12.50');
@@ -2049,11 +2148,11 @@ describe('markdown and decimals', () => {
   });
 });
 
-describe('Anthropic sheet, read against the page by hand', needsPages, () => {
+describe('Anthropic sheet, read against the page by hand', needsPagesOf('anthropic'), () => {
   test('carries the four current models at every published class', () => {
     assert.deepEqual(
       ['input_uncached', 'cache_write_5m', 'cache_write_1h', 'cache_read', 'output'].map((tokenClass) =>
-        price('anthropic', 'claude-opus-5-5', tokenClass),
+        price('anthropic', 'claude-opus-5-6', tokenClass),
       ),
       ['4', '5', '8', '0.20', '20'],
     );
@@ -2065,7 +2164,7 @@ describe('Anthropic sheet, read against the page by hand', needsPages, () => {
     );
     assert.deepEqual(
       ['input_uncached', 'cache_write_5m', 'cache_write_1h', 'cache_read', 'output'].map((tokenClass) =>
-        price('anthropic', 'claude-sonnet-5-5', tokenClass),
+        price('anthropic', 'claude-sonnet-5-6', tokenClass),
       ),
       ['2', '2.50', '4', '0.10', '10'],
     );
@@ -2097,6 +2196,7 @@ describe('Anthropic sheet, read against the page by hand', needsPages, () => {
       'claude-mythos-5-2',
       'claude-opus-5',
       'claude-opus-5-5',
+      'claude-opus-5-6',
     ]);
     assert.equal(rowById('anthropic:claude-opus-5-5:global:batch:all:cache_read'), undefined);
   });
@@ -2141,10 +2241,11 @@ describe('Anthropic sheet, read against the page by hand', needsPages, () => {
       'claude-fable-5-2',
       'claude-mythos-5-2',
     ]);
-    assert.deepEqual(rowById('anthropic:multiplier:prompt-cache-read-claude-opus-5-5').AppliesToModels, [
+    assert.deepEqual(rowById('anthropic:multiplier:prompt-cache-read-claude-opus-5-6').AppliesToModels, [
+      'claude-opus-5-6',
       'claude-opus-5-5',
     ]);
-    assert.equal(rowById('anthropic:multiplier:prompt-cache-read-claude-sonnet-5-5').Multiplier, '0.05');
+    assert.equal(rowById('anthropic:multiplier:prompt-cache-read-claude-sonnet-5-6').Multiplier, '0.05');
   });
 
   test('carries Claude Fable 5.2 and Claude Mythos 5.2 at every tier the page prints', () => {
@@ -2172,7 +2273,7 @@ describe('Anthropic sheet, read against the page by hand', needsPages, () => {
   });
 });
 
-describe('OpenAI sheet, read against the page by hand', needsPages, () => {
+describe('OpenAI sheet, read against the page by hand', needsPagesOf('openai'), () => {
   const short = { ContextTierMaxInputTokens: 272000 };
   const long = { ContextTierMinInputTokens: 272000 };
 
@@ -2245,7 +2346,7 @@ describe('OpenAI sheet, read against the page by hand', needsPages, () => {
   });
 });
 
-describe('Google sheet, read against the page by hand', needsPages, () => {
+describe('Google sheet, read against the page by hand', needsPagesOf('google'), () => {
   test('a cell with two dated steps gives two ranges', () => {
     assert.deepEqual(googleParser.readPriceCell('$2.00 through November 30, 2026. $4.00 starting December 1, 2026.'), [
       { amount: '2.00', storage: false, EffectiveEnd: '2026-12-01' },
@@ -2430,7 +2531,7 @@ describe('Google sheet, read against the page by hand', needsPages, () => {
   });
 });
 
-describe('Copilot sheet, read against the page by hand', needsPages, () => {
+describe('Copilot sheet, read against the page by hand', needsPagesOf('github-copilot'), () => {
   test('states the AI credit rate', () => {
     assert.equal(rowById('github-copilot:credit:ai-credit').ListUnitPrice, '0.01');
   });
@@ -2507,7 +2608,7 @@ describe('Copilot sheet, read against the page by hand', needsPages, () => {
   });
 });
 
-describe('Cursor sheet, read against the page by hand', needsPages, () => {
+describe('Cursor sheet, read against the page by hand', needsPagesOf('cursor'), () => {
   test('carries the 500k and 1M variants as models and keeps the input-length rows 0.4.3 read', () => {
     const before = readRelease(PREVIOUS).find(({ Provider }) => Provider === 'cursor').rows;
     const long = priceOf('cursor', 'grok-4.7', 'input_uncached', { ContextTierMinInputTokens: 256000 });
@@ -2648,7 +2749,7 @@ describe('every sheet', needsPages, () => {
   });
 });
 
-describe('the scrape job', needsPages, () => {
+describe('the scrape job', needsEveryPage, () => {
   // A later reading of the pages, which records no earlier reading of its own.
   const reading = Object.fromEntries(Object.entries(pages).map(([id, { firstSeen, ...page }]) => [id, page]));
   const changed = (id, from, to) => ({
@@ -2789,7 +2890,8 @@ describe('the cross-check', needsPages, () => {
     JSON.parse(readFileSync(join(TESTDATA, sources.find((source) => source.id === id).file), 'utf8'));
   const run = (candidate) =>
     buildCrosscheck({
-      sheets: candidate,
+      sheets: candidate.filter(({ Provider }) => !carriedFrom(Provider, pages)),
+      carried: candidate.filter(({ Provider }) => carriedFrom(Provider, pages)),
       litellm: snapshot('litellm-map'),
       openrouter: snapshot('openrouter-listing'),
       sources,

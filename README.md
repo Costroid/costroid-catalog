@@ -47,6 +47,8 @@ Each sheet's fallback row prices a model the sheet does not name, and is the hig
 
 A release is a directory under `sheets/`. A published release never changes in place. A customer pins a version.
 
+A release can read some providers' pages and carry the other sheets from the release before: `npm run build -- --version <x.y.z> --only anthropic`. A carried sheet keeps its rows, its sources and its `SheetDate`, so the date on each sheet is the day its provider's pages were read. `reports/<version>-sources.json` marks each page that was not read again with `carriedFrom`, and `reports/<version>-diff.md` lists the carried sheets.
+
 Each release from 0.2.0 on has a tag, `v<version>`. Release 0.1.0 predates tags.
 
 ## Licence

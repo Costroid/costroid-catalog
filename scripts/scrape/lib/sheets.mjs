@@ -43,6 +43,9 @@ export function releases() {
 // The newest published release: the one the saved pages are checked against.
 export const CATALOG_VERSION = releases().at(-1);
 
+// The provider names a release can refresh on their own.
+export const PROVIDERS = PARSERS.map(({ META }) => META.sheet);
+
 export const releaseBefore = (version) =>
   releases()
     .filter((release) => compareVersions(release, version) < 0)
@@ -68,10 +71,28 @@ export function loadSources(version = CATALOG_VERSION) {
   return existsSync(path) ? readJson(path) : readSources();
 }
 
+// The sources of a release that reads the pages of the named providers and carries every other sheet from the
+// release before. A page not read keeps the entry of the release that read it, which carriedFrom names.
+export function refreshing(providers, fetched, before, version) {
+  const fresh = new Set(PAGES.filter(({ provider }) => providers.includes(provider)).map(({ id }) => id));
+  const pages = new Set(PAGES.map(({ id }) => id));
+  return fetched.map((source) => {
+    if (!pages.has(source.id) || fresh.has(source.id)) return source;
+    const earlier = before.find(({ id }) => id === source.id);
+    if (!earlier) throw new Error(`${version} records no reading of ${source.id}, so its sheet cannot be carried`);
+    return { ...earlier, carriedFrom: earlier.carriedFrom ?? version };
+  });
+}
+
+// A carried page is not read again, so it has no text and its saved bytes are not needed.
 export function loadPages(sources = loadSources(), directory = TESTDATA) {
   const pages = {};
   const providerPages = new Set(PAGES.map(({ id }) => id));
   for (const source of sources.filter(({ id }) => providerPages.has(id))) {
+    if (source.carriedFrom) {
+      pages[source.id] = source;
+      continue;
+    }
     const bytes = readFileSync(join(directory, source.file));
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     if (sha256 !== source.sha256) throw new Error(`${source.file}: hash differs from the source record`);
@@ -202,7 +223,45 @@ function firstReadDay(page, earlier, sheetDate) {
   return day;
 }
 
+// The release whose reading of a provider's pages this one carries, and null when it read them itself.
+export function carriedFrom(provider, pages) {
+  const own = PAGES.filter((page) => page.provider === provider).map(({ id }) => pages[id]);
+  const releases = new Set(own.map((page) => page?.carriedFrom ?? null));
+  if (releases.size > 1) throw new Error(`${provider}: some of its pages are carried and some are not`);
+  return [...releases][0];
+}
+
+// A carried sheet is the earlier release's, row for row and under its own date. Only the release it is in changes.
+function carrySheet(provider, from, { version, previous }) {
+  const earlier = previous.find(({ Provider }) => Provider === provider);
+  if (!earlier) throw new Error(`${provider}: the release before ${version} has no sheet to carry`);
+  return {
+    ended: [],
+    sheet: { ...earlier, CatalogVersion: version },
+    omissions: [
+      {
+        provider,
+        item: 'Every item the earlier report names',
+        reason: `The page was not read for this release. The sheet is the one of ${from}, and reports/${from}-omissions.md names what it leaves out.`,
+      },
+    ],
+  };
+}
+
 function buildSheet(parser, pages, { version, previous, sheetDate }) {
+  const { sheet } = parser.META;
+  const carried = carriedFrom(sheet, pages);
+  if (carried) return carrySheet(sheet, carried, { version, previous });
+  return readSheet(parser, pages, { version, previous, sheetDate: sheetDate ?? dayRead(sheet, pages) });
+}
+
+// A sheet is dated by the day its provider's pages were read.
+function dayRead(provider, pages) {
+  const { id } = PAGES.find((page) => page.provider === provider);
+  return pages[id].retrievedAt.slice(0, 10);
+}
+
+function readSheet(parser, pages, { version, previous, sheetDate }) {
   const { sheet, serviceProviderName } = parser.META;
   const factory = makeRowFactory({ provider: sheet, serviceProviderName, sheetDate });
   const earlier = previous.find(({ Provider }) => Provider === sheet);
@@ -313,21 +372,14 @@ function buildSheet(parser, pages, { version, previous, sheetDate }) {
   };
 }
 
-function buildOptions(
-  pages,
-  {
-    version = CATALOG_VERSION,
-    previous = previousOf(version),
-    sheetDate = pages['anthropic-pricing'].retrievedAt.slice(0, 10),
-  } = {},
-) {
+function buildOptions({ version = CATALOG_VERSION, previous = previousOf(version), sheetDate } = {}) {
   versionParts(version);
   return { version, previous, sheetDate };
 }
 
 // With no options, the build of the newest release from its own pages.
 export function buildSheets(pages, options) {
-  const resolved = buildOptions(pages, options);
+  const resolved = buildOptions(options);
   const built = PARSERS.map((parser) => buildSheet(parser, pages, resolved));
   return {
     sheets: built.map(({ sheet }) => sheet),
@@ -338,7 +390,7 @@ export function buildSheets(pages, options) {
 
 // Builds every sheet whose parser reads its page, and names each parser that cannot, with its error.
 export function buildEachSheet(pages, options) {
-  const resolved = buildOptions(pages, options);
+  const resolved = buildOptions(options);
   const sheets = [];
   const ended = [];
   const failures = [];
