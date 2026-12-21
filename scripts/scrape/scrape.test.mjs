@@ -272,14 +272,14 @@ const ANTHROPIC_STATUS = [
   '',
 ].join('\n');
 
-const parseAnthropic = (text, previous) =>
+const THINKING_BILLED = 'With thinking on, the tokens Claude spends reasoning are billed as output tokens.';
+
+const parseAnthropic = (text, previous, thinking = THINKING_BILLED) =>
   anthropicParser.parse(
     {
       'anthropic-pricing': handWritten(text),
       'anthropic-model-status': handWritten(ANTHROPIC_STATUS),
-      'anthropic-thinking': handWritten(
-        'With thinking on, the tokens Claude spends reasoning are billed as output tokens.',
-      ),
+      'anthropic-thinking': handWritten(thinking),
     },
     factoryFor(anthropicParser.META),
     previous,
@@ -1181,6 +1181,31 @@ describe('parsers on hand-written pages', () => {
     assert.throws(() => parseAnthropic(others), /gives other models 0\.2x, the cache read row 0\.1x/);
     const cellOnly = anthropicPage({ cacheHits: null });
     assert.throws(() => parseAnthropic(cellOnly), /no table with column "Cache hit multiplier"/);
+  });
+
+  test('reads a cache read row that states a range, and holds both of its ends to the per-model table', () => {
+    const cell = '| Cache read (hit) | 0.1x base input price on most models |';
+    const ranged = (range) => {
+      assert.ok(anthropicPage().includes(cell));
+      return anthropicPage().replace(cell, `| Cache read (hit) | ${range} base input price |`);
+    };
+    const rows = parseAnthropic(ranged('0.025x to 0.1x'));
+    assert.equal(handRow(rows, 'anthropic:multiplier:prompt-cache-read').Multiplier, '0.1');
+    assert.equal(handRow(rows, 'anthropic:multiplier:prompt-cache-read-claude-fable-5-2').Multiplier, '0.025');
+    assert.throws(
+      () => parseAnthropic(ranged('0.025x to 0.2x')),
+      /gives other models 0\.1x, the cache read row 0\.2x/,
+    );
+    assert.throws(
+      () => parseAnthropic(ranged('0.01x to 0.1x')),
+      /the cache read row starts at 0\.01x, the cache hit table at 0\.025x/,
+    );
+  });
+
+  test('reads either sentence the thinking page bills reasoning under, and no page without one', () => {
+    const now = '* **Cost:** You pay for all thinking as output tokens, whether or not you see it.';
+    assert.deepEqual(parseAnthropic(anthropicPage(), undefined, now), parseAnthropic(anthropicPage()));
+    assert.throws(() => parseAnthropic(anthropicPage(), undefined, 'Thinking is free.'), /thinking billing not found/);
   });
 
   test('a model whose own cache hit multiplier left the page stops the build', () => {

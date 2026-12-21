@@ -1,3 +1,4 @@
+import { compareDecimals } from '../lib/decimal.mjs';
 import { moneyOf, parseTables, requireMatch, sections, stripMarkup } from '../lib/markdown.mjs';
 
 export const META = { sheet: 'anthropic', serviceProviderName: 'Anthropic' };
@@ -48,6 +49,26 @@ function versionOf(name) {
 }
 
 const FIRST_US_REGION_VERSION = 406;
+
+// The cache read row of the cache operation table states one multiplier, the default, or since December 2026 a
+// range, "0.025x to 0.1x". The range ends at the default, which "All other models" in the cache hit table must
+// restate, and starts at the lowest multiplier that table gives a model.
+function cacheReadRow(table) {
+  const row = table.rows.find((candidate) => candidate['Cache operation'] === 'Cache read (hit)');
+  const [, lowest, multiplier] = requireMatch(
+    row?.Multiplier ?? '',
+    /^(?:([\d.]+)x to )?([\d.]+)x base input price/,
+    'Cache read (hit)',
+  );
+  return { lowest, multiplier };
+}
+
+function requireLowest(ownReads, { lowest }) {
+  if (lowest === undefined) return;
+  const least = ownReads.map(({ multiplier }) => multiplier).sort((a, b) => compareDecimals(a, b))[0];
+  if (least === undefined || compareDecimals(least, lowest) !== 0)
+    throw new Error(`anthropic: the cache read row starts at ${lowest}x, the cache hit table at ${least ?? 'none'}x`);
+}
 
 // Each row of the cache hit table names one or more models and their multiplier. "All other models"
 // restates the default, which must agree with the cache operation table.
@@ -166,7 +187,7 @@ export function parse(pages, factory, previous) {
     const row = cacheTable.rows.find((candidate) => candidate['Cache operation'] === operation);
     return requireMatch(row?.Multiplier ?? '', /^([\d.]+)x base input price/, operation)[1];
   };
-  const defaultRead = multiplierOf('Cache read (hit)');
+  const defaultRead = cacheReadRow(cacheTable);
   rows.push(
     factory.multiplier(pricing, {
       key: 'prompt-cache-write-5m',
@@ -185,12 +206,13 @@ export function parse(pages, factory, previous) {
     factory.multiplier(pricing, {
       key: 'prompt-cache-read',
       ModifierKind: 'prompt_cache',
-      Multiplier: defaultRead,
+      Multiplier: defaultRead.multiplier,
       AppliesToTokenClasses: ['cache_read'],
       Condition: 'Multiplies the base input price, except on models a narrower row names.',
     }),
   );
-  const ownReads = cacheReadMultipliers(findTable(tables, 'Cache hit multiplier'), index, defaultRead);
+  const ownReads = cacheReadMultipliers(findTable(tables, 'Cache hit multiplier'), index, defaultRead.multiplier);
+  requireLowest(ownReads, defaultRead);
   for (const { ids, multiplier } of ownReads) {
     rows.push(
       factory.multiplier(pricing, {
@@ -269,7 +291,11 @@ export function parse(pages, factory, previous) {
   );
 
   const thinking = pages['anthropic-thinking'];
-  requireMatch(thinking.text, /the tokens Claude spends reasoning are billed as output tokens/, 'thinking billing');
+  requireMatch(
+    thinking.text,
+    /the tokens Claude spends reasoning are billed as output tokens|You pay for all thinking as output tokens/,
+    'thinking billing',
+  );
   rows.push(factory.reasoning(thinking, { key: 'thinking' }));
 
   const statusOnly = index.filter(({ id, status }) => !models.has(id) && status !== 'retired').map(({ id }) => id);
