@@ -2401,6 +2401,8 @@ describe('Anthropic sheet, read against the page by hand', needsPagesOf('anthrop
 
   test('leaves a blank tool overhead cell without a row', () => {
     assert.equal(rowById('anthropic:tool-overhead:claude-opus-5-5:auto_none').OverheadTokens, 286);
+    assert.equal(rowById('anthropic:tool-overhead:claude-opus-5-6:auto_none').OverheadTokens, 285);
+    assert.equal(rowById('anthropic:tool-overhead:claude-sonnet-5-6:auto_none').OverheadTokens, 285);
     assert.equal(rowById('anthropic:tool-overhead:claude-opus-5-5:any_tool'), undefined);
     assert.equal(rowById('anthropic:tool-overhead:claude-opus-5:any_tool').OverheadTokens, 406);
   });
@@ -2590,7 +2592,7 @@ describe('Google sheet, read against the page by hand', needsPagesOf('google'), 
     }
     assert.equal(
       priceOf('google', 'gemini-4-carbon', 'output', { ServiceTier: 'contributor' }).EffectiveStart,
-      '2026-12-21',
+      sheet('google').SheetDate,
     );
     assert.ok(
       !sheet('google').rows.some(
@@ -2714,6 +2716,22 @@ describe('Copilot sheet, read against the page by hand', needsPagesOf('github-co
       '0.20',
     );
     assert.equal(price('github-copilot', 'gpt-5.6-sol', 'output', { ContextTierMinInputTokens: 272000 }), '30.00');
+  });
+
+  test('carries Claude Opus 5.6 and Claude Sonnet 5.6 as printed', () => {
+    const printed = {
+      'claude-opus-5.6': ['4.00', '0.20', '5.00', '20.00'],
+      'claude-sonnet-5.6': ['2.00', '0.10', '2.50', '10.00'],
+    };
+    for (const [model, prices] of Object.entries(printed)) {
+      assert.deepEqual(
+        ['input_uncached', 'cache_read', 'cache_write_unspecified', 'output'].map((tokenClass) =>
+          price('github-copilot', model, tokenClass),
+        ),
+        prices,
+        model,
+      );
+    }
   });
 
   test('a footnoted promotion ends where the footnote says', () => {
