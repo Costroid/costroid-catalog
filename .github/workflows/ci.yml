@@ -31,12 +31,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require a sign-off on every commit
+      # Only a maintainer can push a branch to this repository, so a commit under the maintainer's address needs no line
+      # there. On a fork anybody can write any address, and every commit needs one.
+      - name: Require a sign-off on every contributor's commit
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          MAINTAINER: 72264947+erenozen@users.noreply.github.com
         run: |
-          unsigned=$(git log --no-merges --format='%h %(trailers:key=Signed-off-by,valueonly,separator=%x20)' "$BASE..$HEAD" | awk 'NF < 2 { print $1 }')
+          own=
+          if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then own=$MAINTAINER; fi
+          unsigned=$(git log --no-merges --format='%h%x09%(trailers:key=Signed-off-by,valueonly,separator=%x20)%x09%ae' "$BASE..$HEAD" | awk -F '\t' -v own="$own" '$2 == "" && (own == "" || $3 != own) { print $1 }')
           if [ -n "$unsigned" ]; then
             echo "Commits without Signed-off-by: $unsigned"
             exit 1

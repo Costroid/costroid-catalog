@@ -2,7 +2,7 @@
 
 ## Developer Certificate of Origin
 
-Every commit carries a sign-off. There is no contributor licence agreement.
+Every commit of a contributor carries a sign-off. There is no contributor licence agreement.
 
 Sign off with `git commit -s`. The trailer states that you agree to the [Developer Certificate of Origin 1.1](https://developercertificate.org/):
 
@@ -11,6 +11,8 @@ Signed-off-by: Your Name <you@example.com>
 ```
 
 CI rejects a pull request with an unsigned commit. Contributions are licensed under Apache-2.0, the licence of this repository.
+
+Commits the maintainers make with their automation carry a `Co-Authored-By` line. They are not signed and carry no `Signed-off-by`. The Developer Certificate of Origin and its CI check apply to pull requests from contributors.
 
 ## Changing the repository
 
